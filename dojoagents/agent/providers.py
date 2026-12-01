@@ -729,12 +729,18 @@ class OpenAICompatibleProvider:
             request_started = time.perf_counter()
             request_started_wall = time.time()
             try:
+                sanitized_messages = [
+                    ({k: v for k, v in m.items() if k != "name"} if isinstance(m, dict) else m)
+                    for m in messages
+                ]
+                formatted_tools = [{"type": "function", "function": tool} for tool in tools]
                 create_kwargs: dict[str, Any] = {
                     "model": actual_model,
-                    "messages": messages,
-                    "tools": [{"type": "function", "function": tool} for tool in tools] or None,
+                    "messages": sanitized_messages,
                     "stream": stream,
                 }
+                if formatted_tools:
+                    create_kwargs["tools"] = formatted_tools
                 create_kwargs.update(options)
                 if include_raw_response:
                     result = await self._raw_completion(client, create_kwargs, request_context)
