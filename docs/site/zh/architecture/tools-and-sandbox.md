@@ -26,6 +26,11 @@ Tools 是 Agent 执行外部动作的标准接口；Sandbox 负责在执行前�
 
 工具 handler 返回 `dict[str, Any]` 或字符串，最终会被规范化为 `ToolResult`。结构化字段包括 `data`、`viz_blocks`、`artifacts`、`resource_changes`。
 
+
+工具执行状态以 `ToolResult.ok` 为准，桥接事件据此设置 `status=success|error`；Agent Loop 的失败事件、护栏与任务账本不得扫描正文中的 `error` 字样判断失败。handler 若返回业务失败，必须显式返回 `ok=false` 与错误详情；仅返回包含错误描述的普通正文仍是成功输出。遥测使用归一化后的 `ok`。
+
+`web_extract` 为每个请求 URL 返回一条 `results`，保留逐页 `error`（成功时为 null）。`data.status` 为 `success`（全部可读）、`partial_success`（部分可读）或 `failed`（无可读页面）；`data.success` 和顶层 `ok` 仅表示至少一页可用。空正文或后端遗漏的 URL 显式记为失败；部分成功保留可用正文，全部失败保留逐页错误并返回执行失败。截断仍通过 `truncated` 表示，不自动视为提取失败。
+
 ## 相关代码
 
 - `dojoagents/tools/registry.py`

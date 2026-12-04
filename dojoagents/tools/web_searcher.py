@@ -121,10 +121,7 @@ def _require_web_api_key(cfg: WebToolsConfig) -> str:
     key = (cfg.api_key or "").strip()
     if key:
         return key
-    raise RuntimeError(
-        "Web tools API key is not configured. Set tools.web.api_key or tools.web.api_key_env "
-        "(for example TAVILY_API_KEY) in ~/.dojo/agents.yaml"
-    )
+    raise RuntimeError("Web tools API key is not configured. Set tools.web.api_key or tools.web.api_key_env " "(for example TAVILY_API_KEY) in ~/.dojo/agents.yaml")
 
 
 def _strip_html_to_text(raw: str) -> tuple[str, str]:
@@ -395,23 +392,33 @@ def get_web_searcher_specs(cfg: WebToolsConfig) -> list[ToolSpec]:
         truncated = False
         processing_applied = "none"
         results: list[dict[str, Any]] = []
-        for row in rows:
+        by_url = {str(row.get("url") or ""): row for row in rows}
+        for url in urls:
+            row = by_url.get(url, {})
             content = str(row.get("content") or "")
+            error = str(row.get("error") or "").strip() or None
+            if not error and not content.strip():
+                error = "No readable page content returned" if row else "No extraction result returned"
             trimmed, was_truncated, applied = _trim_content(content, cfg)
             truncated = truncated or was_truncated
             if applied != "none":
                 processing_applied = applied
             results.append(
                 {
-                    "url": str(row.get("url") or ""),
+                    "url": url,
                     "title": str(row.get("title") or ""),
                     "content": trimmed,
-                    "error": row.get("error"),
+                    "error": error,
                 }
             )
-        payload = {"success": True, "results": results}
+        succeeded = sum(result["error"] is None for result in results)
+        status = "success" if succeeded == len(results) else "partial_success" if succeeded else "failed"
+        payload = {"success": bool(succeeded), "status": status, "results": results}
+        serialized = json.dumps(payload, ensure_ascii=False)
         return {
-            "content": json.dumps(payload, ensure_ascii=False),
+            "ok": bool(succeeded),
+            "error": "" if succeeded else serialized,
+            "content": serialized,
             "data": payload,
             "truncated": truncated,
             "metadata": {"backend": backend, "processing_applied": processing_applied},

@@ -22,6 +22,11 @@ Tools are the standard interface for agent actions. Sandbox policy applies safet
 
 Tool handlers return `dict[str, Any]` or strings. Results are normalized into `ToolResult` (`data`, `viz_blocks`, `artifacts`, `resource_changes`).
 
+
+Execution status comes from `ToolResult.ok`, which the bridge maps to `status=success|error`. Failure events, guardrails and the tool ledger must not infer failure from the word `error` in tool text. Handlers must declare business failures with `ok=false` and error details; ordinary text discussing errors remains a successful result. Telemetry uses the normalized `ok` value.
+
+`web_extract` returns one `results` entry per requested URL, with per-page `error` (null on success). `data.status` is `success` (all pages readable), `partial_success` (some readable), or `failed` (none readable). `data.success` and top-level `ok` mean at least one page is usable. Empty content and URLs omitted by the backend are explicit failures. Partial results retain usable content; complete failures retain per-page errors and fail execution. Truncation remains a separate `truncated` signal.
+
 ## Related code
 
 - `dojoagents/tools/registry.py`

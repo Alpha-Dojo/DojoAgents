@@ -1842,7 +1842,7 @@ class AgentLoop:
             content = event.result.get("content", [])
             raw_result = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and "text" in b)
 
-            is_failed = event.result.get("status") == "error" or "error" in raw_result.lower()
+            is_failed = event.result.get("status") == "error"
 
             # 1. Event trigger check for failure
             if is_failed and not internal_agent_tool:
@@ -2428,7 +2428,6 @@ class AgentLoop:
         if "generativelanguage.googleapis.com" in base_url:
             return None
         from openai import AsyncOpenAI, DEFAULT_TIMEOUT
-        import httpx
 
         timeout_args = {}
         if provider_cfg.connect_timeout is not None:
