@@ -1164,7 +1164,7 @@ class FileSessionStore:
                 )
                 encoded = _encode(usage)
                 if duplicate is not None:
-                    if duplicate != encoded:
+                    if _usage(duplicate) != usage:
                         raise SessionConflictError("usage idempotency conflict")
                     persisted.append(_usage(duplicate))
                     continue
@@ -1534,7 +1534,7 @@ class FileSessionStore:
                     None,
                 )
                 encoded = _encode(usage)
-                if duplicate_usage is not None and duplicate_usage != encoded:
+                if duplicate_usage is not None and _usage(duplicate_usage) != usage:
                     raise SessionConflictError("usage idempotency conflict")
                 if duplicate_usage is None:
                     stored_usage.append(encoded)
