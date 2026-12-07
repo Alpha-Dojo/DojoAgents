@@ -12,6 +12,7 @@ def build_llm_provider(name: str | None, config: LLMProviderConfig) -> LLMProvid
             api_key_env=config.api_key_env,
             base_url=config.base_url,
             extra_headers=config.extra_headers,
+            options=config.options,
         )
     provider = OpenAICompatibleProvider(
         api_key=config.api_key,

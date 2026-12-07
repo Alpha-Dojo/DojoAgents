@@ -53,7 +53,7 @@ from dojoagents.dashboard.sse import (
 )
 from dojoagents.dashboard.auth import get_session_principal
 from dojoagents.sessions.models import SessionPrincipal
-from dojoagents.config.loader import resolve_provider_config
+from dojoagents.config.loader import ConfigStore, resolve_provider_config
 from dojoagents.agent.provider_factory import build_llm_provider
 from dojoagents.agent.model_context import ModelContextRegistry
 from dojoagents.agent.token_ledger import SessionTokenLedger
@@ -495,7 +495,7 @@ def create_app(  # noqa: C901
                 content={"error": "Request body must be a JSON object"},
             )
         # Deep-merge payload into existing raw config, then save
-        from dojoagents.config.loader import _deep_merge
+        from dojoagents.config.loader import _deep_merge, _parse_llm_config
 
         current_raw = store.raw()
         _restore_redacted_provider_headers(payload, current_raw)
@@ -520,6 +520,16 @@ def create_app(  # noqa: C901
 
         requires_restart = any(_at_path(current_raw, path) != _at_path(merged, path) for path in restart_paths)
         _sync_agent_model_with_default_provider(merged)
+        profiles = merged.get("profiles", {})
+        for profile in [None, *(profiles if isinstance(profiles, dict) else ())]:
+            try:
+                resolved = ConfigStore._resolve_raw(merged, profile=profile)
+                llm = _parse_llm_config(resolved.get("llm_provider", {}))
+                for provider_name, provider_config in llm.providers.items():
+                    build_llm_provider(provider_name, provider_config)
+            except ValueError as exc:
+                error = f"profiles.{profile}: {exc}" if profile is not None else str(exc)
+                return JSONResponse(status_code=422, content={"error": error})
         try:
             store.save_raw(merged)
         except PermissionError as exc:

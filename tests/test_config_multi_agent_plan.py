@@ -188,6 +188,17 @@ class TestConfigLoader:
         cfg = _to_config({"llm_provider": {"providers": {"qwen": {"connect_timeout": 60}}}})
         assert cfg.llm_provider.providers["qwen"].connect_timeout == 60
 
+    def test_provider_options_are_passed_through_and_kept_private(self, tmp_path):
+        options = {"mode": "custom", "credentials": {"value": "example"}}
+        store = ConfigStore(tmp_path / "agents.yaml")
+        store.save_raw({"llm_provider": {"providers": {"custom": {"options": options}}}})
+        assert store.snapshot().llm_provider.providers["custom"].options == options
+        assert "options" not in store.redacted()["llm_provider"]["providers"]["custom"]
+
+    def test_provider_rejects_a_non_mapping_options_value(self):
+        with pytest.raises(ValueError, match=r"\.options must be a mapping"):
+            _to_config({"llm_provider": {"providers": {"custom": {"options": ["setting"]}}}})
+
     @pytest.mark.parametrize("value", [0, -1, True, "60", float("inf"), float("nan")])
     def test_provider_rejects_invalid_connection_timeout(self, value):
         with pytest.raises(ValueError, match="connect_timeout"):

@@ -5,9 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from dojoagents.agent.runtime import RuntimeFactory
 from dojoagents.config.loader import ConfigStore
 from dojoagents.dashboard.server import (
     _sync_runtime_agent_from_config,
@@ -86,6 +89,85 @@ def test_put_config_saves_and_returns_updated(tmp_path):
     assert saved["logging"]["level"] == "DEBUG"
     # Original top-level keys preserved
     assert saved["version"] == 1
+
+
+def test_put_config_validates_adapter_options_before_saving(tmp_path, monkeypatch):
+    runtime, cfg_file = _make_runtime_with_config(tmp_path, {"llm_provider": {
+        "default": "openai",
+        "providers": {
+            "openai": {"model": "test-openai"},
+            "gemini": {"model": "test-gemini", "base_url": "https://gateway.test/v1beta", "options": {"stream_format": "delta"}},
+        },
+    }})
+    original = cfg_file.read_bytes()
+    client = TestClient(create_app(runtime))
+
+    rejected = client.put("/api/config", json={"llm_provider": {"providers": {"gemini": {"options": {"stream_format": "dleta"}}}}})
+    assert rejected.status_code == 422
+    assert "options.stream_format" in rejected.json()["error"]
+    assert cfg_file.read_bytes() == original
+
+    monkeypatch.setenv("DOJO_TEST_STREAM_FORMAT", "snapshot")
+    accepted = client.put("/api/config", json={"llm_provider": {"providers": {"gemini": {"options": {"stream_format": "${DOJO_TEST_STREAM_FORMAT}"}}}}})
+    assert accepted.status_code == 200
+    assert runtime.config_store.snapshot().llm_provider.providers["gemini"].options["stream_format"] == "snapshot"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("profile", ["nightly", "default"])
+async def test_put_config_validates_effective_profile_provider_options(tmp_path, monkeypatch, profile):
+    runtime, cfg_file = _make_runtime_with_config(
+        tmp_path,
+        {
+            "harness": {"id": "minimal", "factory": "tests.fixtures.minimal_harness:create_harness"},
+            "tasks": {"enabled": False},
+            "sessions": {"enabled": False, "root": str(tmp_path / "sessions")},
+            "llm_provider": {
+                "default": "gemini",
+                "providers": {
+                    "gemini": {"model": "test-gemini", "base_url": "https://gateway.test/v1beta", "options": {"stream_format": "delta"}},
+                },
+            },
+        },
+    )
+    original = cfg_file.read_bytes()
+    options = {"stream_format": "dleta"}
+    patch = {"profiles": {profile: {"llm_provider": {"providers": {"gemini": {"options": options}}}}}}
+    transport = httpx.ASGITransport(app=create_app(runtime))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        rejected = await client.put("/api/config", json=patch)
+        assert rejected.status_code == 422
+        assert f"profiles.{profile}" in rejected.json()["error"]
+        assert "options.stream_format" in rejected.json()["error"]
+        assert cfg_file.read_bytes() == original
+
+        monkeypatch.setenv("DOJO_TEST_STREAM_FORMAT", "snapshot")
+        monkeypatch.setenv("DOJO_TEST_ADAPTER_TOKEN", "synthetic-adapter-token")
+        options["stream_format"] = "${DOJO_TEST_STREAM_FORMAT}"
+        options["adapter_token"] = "${DOJO_TEST_ADAPTER_TOKEN}"
+        accepted = await client.put("/api/config", json=patch)
+        assert accepted.status_code == 200
+
+    assert runtime.config_store.raw()["profiles"] == patch["profiles"]
+    assert runtime.config_store.snapshot().llm_provider.providers["gemini"].options["stream_format"] == "delta"
+    factory = RuntimeFactory(runtime.config_store)
+    try:
+        baseline = factory.for_profile("base")
+        resolved = factory.for_profile(profile)
+        assert resolved is not baseline
+        await resolved.startup()
+        assert resolved.agent.provider_config.options["stream_format"] == "snapshot"
+        assert resolved.agent.llm_provider._stream_format == "snapshot"
+        assert resolved.agent.provider_config.options["adapter_token"] == "synthetic-adapter-token"
+
+        profile_transport = httpx.ASGITransport(app=create_app(resolved))
+        async with httpx.AsyncClient(transport=profile_transport, base_url="http://testserver") as client:
+            config = await client.get("/api/config")
+        assert config.status_code == 200
+        assert "options" not in config.json()["llm_provider"]["providers"]["gemini"]
+        assert "synthetic-adapter-token" not in config.text
+    finally:
+        await factory.shutdown()
 
 
 def test_put_config_nested_agent_fields(tmp_path):
