@@ -185,52 +185,62 @@ async def test_model_context_registry_fetches_orcarouter_models_index_and_matche
 
 
 @pytest.mark.asyncio
-async def test_model_context_registry_adds_provider_extra_headers(tmp_path, monkeypatch):
-    requested = {}
-
-    class FakeResponse:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"data": []}
-
-    class FakeAsyncClient:
-        def __init__(self, *, timeout):
-            requested["timeout"] = timeout
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-        async def get(self, url, headers):
-            requested["url"] = url
-            requested["headers"] = headers
-            return FakeResponse()
-
+@pytest.mark.parametrize(
+    ("base_url", "author", "catalog_host", "same_origin"),
+    [
+        ("https://openrouter.ai/api/v1", None, "openrouter.ai", True),
+        ("https://openrouter.ai:443/api/v1", None, "openrouter.ai", True),
+        ("https://api.orcarouter.ai/v1", None, "api.orcarouter.ai", True),
+        ("https://orcarouter.ai/v1", None, "api.orcarouter.ai", False),
+        ("https://openrouter.ai:8443/api/v1", None, "openrouter.ai", False),
+        ("http://openrouter.ai/api/v1", None, "openrouter.ai", False),
+        ("https://generativelanguage.googleapis.com/v1beta", "google", "openrouter.ai", False),
+        (None, "google", "openrouter.ai", False),
+        ("https://openrouter.ai.example/api/v1", "google", "openrouter.ai", False),
+    ],
+)
+async def test_model_context_registry_preserves_lookup_and_scopes_headers(tmp_path, monkeypatch, base_url, author, catalog_host, same_origin):
     import httpx
 
-    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-    registry = ModelContextRegistry(tmp_path / "limits.json", default_context_window=32768)
+    requests = []
 
-    info = await registry._retrieve_openrouter_info(
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "google/gemini-test",
+                        "context_length": 8192,
+                        "architecture": {"input_modalities": ["text", "image"]},
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    registry = ModelContextRegistry(tmp_path / "limits.json")
+
+    info = await registry.resolve_info(
+        "gemini" if author else "openai",
         LLMProviderConfig(
-            model="glm-5.2",
-            author="z-ai",
-            base_url="https://openrouter.ai/api/v1",
+            model="gemini-test",
+            author=author,
+            base_url=base_url,
             api_key="test-key",
             extra_headers={"X-Tenant-ID": "tenant-42"},
         ),
-        "openai",
     )
 
-    assert info is None
-    assert requested["headers"] == {
-        "X-Tenant-ID": "tenant-42",
-        "Authorization": "Bearer test-key",
-    }
+    request, = requests
+    path = "/api/v1/models" if catalog_host == "openrouter.ai" else "/v1/models"
+    assert str(request.url) == f"https://{catalog_host}{path}"
+    assert request.headers.get("Authorization") == ("Bearer test-key" if same_origin else None)
+    assert request.headers.get("X-Tenant-ID") == ("tenant-42" if same_origin else None)
+    assert info.context_window == 8192
+    assert info.input_modalities == ("text", "image")
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dojoagents.config.models import LLMProviderConfig
 from dojoagents.logging import LOGGER
@@ -160,6 +161,22 @@ def _router_models_url(provider_cfg: LLMProviderConfig) -> str:
     if _is_orcarouter_config(provider_cfg):
         return "https://api.orcarouter.ai/v1/models"
     return "https://openrouter.ai/api/v1/models"
+
+
+def _can_forward_router_credentials(base_url: str | None, metadata_url: str) -> bool:
+    if not isinstance(base_url, str):
+        return False
+    try:
+        configured = urlsplit(base_url)
+        return (
+            configured.scheme == "https"
+            and configured.hostname == urlsplit(metadata_url).hostname
+            and configured.port in (None, 443)
+            and configured.username is None
+            and configured.password is None
+        )
+    except ValueError:
+        return False
 
 
 def _openrouter_lookup_parts(provider_cfg: LLMProviderConfig) -> tuple[str | None, str | None]:
@@ -333,9 +350,12 @@ class ModelContextRegistry:
             import httpx
 
             url = _router_models_url(provider_cfg)
-            headers = dict(provider_cfg.extra_headers)
-            if provider_cfg.api_key:
-                headers.setdefault("Authorization", f"Bearer {provider_cfg.api_key}")
+            # Router discovery is independent of whether its catalog can receive provider credentials.
+            headers: dict[str, str] = {}
+            if _can_forward_router_credentials(provider_cfg.base_url, url):
+                headers.update(provider_cfg.extra_headers)
+                if provider_cfg.api_key:
+                    headers.setdefault("Authorization", f"Bearer {provider_cfg.api_key}")
             async with httpx.AsyncClient(timeout=10.0) as http:
                 response = await http.get(url, headers=headers)
                 response.raise_for_status()
