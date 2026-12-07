@@ -130,6 +130,9 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
     max_retries = raw.get("max_retries", 5)
     if type(max_retries) is not int or max_retries < 0:
         raise ValueError(f"llm_provider.providers.{name}.max_retries must be a nonnegative integer")
+    options = raw.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError(f"llm_provider.providers.{name}.options must be a mapping")
     raw_model = _as_non_empty_string(raw.get("model"))
     raw_models = raw.get("models", [])
     if raw_models is None:
@@ -187,6 +190,7 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
         context_window=int(context_window) if context_window is not None else None,
         connect_timeout=float(connect_timeout) if connect_timeout is not None else None,
         max_retries=max_retries,
+        options=dict(options),
     )
 
 
@@ -281,12 +285,18 @@ def _store_provider_config(raw: dict[str, Any], *, section: str) -> StoreProvide
     return StoreProviderConfig(provider=provider, factory=factory, options=dict(options))
 
 
+def _parse_llm_config(raw: Any) -> LLMConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("llm_provider must be a mapping")
+    raw_providers = raw.get("providers", {})
+    if not isinstance(raw_providers, dict) or any(value is not None and not isinstance(value, dict) for value in raw_providers.values()):
+        raise ValueError("llm_provider.providers must map provider names to mappings")
+    providers = {name: _provider_config(name, value or {}) for name, value in raw_providers.items()}
+    return LLMConfig(default=raw.get("default"), providers=providers)
+
+
 def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw: dict[str, Any] | None = None) -> AgentsConfig:
-    providers = {name: _provider_config(name, value or {}) for name, value in raw.get("llm_provider", {}).get("providers", {}).items()}
-    llm = LLMConfig(
-        default=raw.get("llm_provider", {}).get("default"),
-        providers=providers,
-    )
+    llm = _parse_llm_config(raw.get("llm_provider", {}))
     _, default_provider = resolve_provider_config(llm)
     agent_raw = raw.get("agent", {})
     compression_ratio = agent_raw.get("compression_threshold_ratio", agent_raw.get("threshold_ratio", 0.8))
@@ -621,21 +631,27 @@ class ConfigStore:
         except FileNotFoundError:
             return (0, 0)
 
-    def _load_raw(self) -> dict[str, Any]:
+    @staticmethod
+    def _resolve_raw(loaded: dict[str, Any], *, profile: str | None = None) -> dict[str, Any]:
         defaults = asdict(AgentsConfig())
         # Agent model defaults to the selected provider model unless explicitly
         # configured. Keeping it in the deep-merge defaults would mask provider
         # model changes from ~/.dojo/agents.yaml.
         defaults.get("agent", {}).pop("model", None)
-        if not self.path.exists():
-            return _expand_env(defaults)
-        loaded = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError(f"{self.path} must contain a YAML mapping")
-        return _expand_env(_deep_merge(defaults, loaded))
+        resolved = _deep_merge(defaults, loaded)
+        if profile is not None:
+            profiles = resolved.get("profiles", {})
+            override = profiles.get(profile, {}) if isinstance(profiles, dict) else {}
+            if isinstance(override, dict):
+                resolved = _deep_merge(resolved, override)
+            elif profile != "default":
+                raise ValueError(f"profile {profile!r} must be a mapping")
+            resolved.pop("profiles", None)
+        return _expand_env(resolved)
 
     def _load_and_validate(self) -> AgentsConfig:
-        return _to_config(self._load_raw(), base_dir=self.path.parent.resolve(), source_raw=self.raw())
+        raw = self.raw()
+        return _to_config(self._resolve_raw(raw), base_dir=self.path.parent.resolve(), source_raw=raw)
 
     def snapshot(self) -> AgentsConfig:
         fingerprint = self._stat_fingerprint()
@@ -645,7 +661,11 @@ class ConfigStore:
         return self._snapshot
 
     def redacted(self) -> dict[str, Any]:
-        data = asdict(self.snapshot())
+        return self._redact_snapshot(self.snapshot())
+
+    @staticmethod
+    def _redact_snapshot(snapshot: AgentsConfig) -> dict[str, Any]:
+        data = asdict(snapshot)
         for name, provider in data.get("llm_provider", {}).get("providers", {}).items():
             configured = bool(provider.get("api_key"))
             if not configured and name == "ollama":
@@ -657,6 +677,8 @@ class ConfigStore:
                 provider["model_keys"] = {key: "***" for key in provider["model_keys"]}
             if provider.get("extra_headers"):
                 provider["extra_headers"] = {key: "***" for key in provider["extra_headers"]}
+            # Only the adapter knows which of its options contain credentials.
+            provider.pop("options", None)
         sensitive_fragments = ("dsn", "password", "secret", "access_key", "api_key", "token", "credential", "endpoint")
 
         def redact_options(value: Any) -> Any:

@@ -14,6 +14,8 @@ Each HTTP request has a separate `call_id`. The `llm_request_attempt`, `llm_requ
 
 ## Example
 
+Provider-specific settings go under `llm_provider.providers.<name>.options`. The Gemini adapter always reads streams from Google Gemini and Vertex AI endpoints as deltas. For a custom endpoint, set `options.stream_format` to `delta` if it forwards Gemini chunks as received, or to `snapshot` if it sends cumulative parts. Custom endpoints without this setting use `generateContent` to return a complete response.
+
 OpenAI-compatible providers accept `connect_timeout` in seconds as a finite positive number. It overrides only connection establishment; omitting it preserves the SDK default. Chat, context compression and Strands clients share this setting, while read/write/pool timeouts and retry counts retain their existing values.
 
 ```yaml

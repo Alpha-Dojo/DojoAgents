@@ -244,6 +244,66 @@ async def test_canonical_history_persists_and_replays_complete_tool_transcript(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_format", ["delta", "snapshot"])
+async def test_gemini_gateway_uses_complete_tool_arguments_for_execution_and_replay(tmp_path, stream_format):
+    import httpx
+
+    from dojoagents.agent.provider_factory import build_llm_provider
+    from dojoagents.config.loader import _to_config
+
+    cfg = _to_config({"llm_provider": {"providers": {"gemini": {
+        "base_url": "https://gateway.test/v1beta", "api_key": "test-key", "options": {"stream_format": stream_format},
+    }}}})
+    provider = build_llm_provider("gemini", cfg.llm_provider.providers["gemini"])
+    service = await _service(tmp_path)
+    loop = _loop(provider, service)
+    loop.model_context_registry.resolve = AsyncMock(return_value=32768)
+
+    expected_args = {"symbol": "A", "optional": None}
+    executed = []
+
+    async def lookup(args):
+        executed.append(args)
+        return {"content": "Found A"}
+
+    loop.tool_executor.registry.register(ToolSpec("lookup", "Read a record", {"type": "object"}, lookup))
+    expected_call = {"id": "lookup-1", "name": "lookup", "args": expected_args}
+    first_frames = [
+        {"functionCall": {"id": "lookup-1", "name": "lookup", "args": '{"symbol":'}, "thoughtSignature": "tool-signature"},
+        {"functionCall": {"id": "lookup-1", "name": None, "args": '"A","optional":null}'}, "thoughtSignature": None},
+        {"functionCall": None},
+    ]
+    requests = []
+
+    def respond(request):
+        assert request.url.path.endswith(":streamGenerateContent")
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            parts = first_frames
+        else:
+            assert len(requests) == 2
+            assert body["contents"][-2]["parts"] == [{"functionCall": expected_call, "thoughtSignature": "tool-signature"}]
+            assert body["contents"][-1]["parts"] == [
+                {"functionResponse": {"id": "lookup-1", "name": "lookup", "response": {"content": "Found A"}}}
+            ]
+            parts = [{"text": "Done."}]
+        frames = [json.dumps({"candidates": [{"content": {"role": "model", "parts": [part]}}]}) for part in parts]
+        frames.append('{"candidates":[{"finishReason":"STOP"}]}')
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(f"data: {frame}\n\n" for frame in frames))
+
+    client = httpx.AsyncClient
+    try:
+        with patch.object(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs)):
+            result = await loop.run(ChatRequest("Read the record", session_id="s1", principal=SessionPrincipal("alice")))
+        assert result.content == "Done."
+        assert executed == [expected_args]
+        assert len(requests) == 2
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_parallel_tools_checkpoint_each_transcript_message_once(tmp_path):
     service = await _service(tmp_path)
     principal = SessionPrincipal("alice")

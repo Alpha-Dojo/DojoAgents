@@ -6,6 +6,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+import yaml
+
 from dojoagents.agent.loop import AgentLoop
 from dojoagents.agent.session_manager import DojoAgentSessionManager
 from dojoagents.agent.provider_state import ProviderConversationState
@@ -43,11 +45,11 @@ class _ProfileConfigStore:
         return dict(self._raw)
 
     def redacted(self) -> dict[str, Any]:
-        return asdict(self._snapshot)
+        return ConfigStore._redact_snapshot(self._snapshot)
 
 
 class RuntimeFactory:
-    """Cache Runtime instances by resolved Harness capability profile."""
+    """Cache Runtime instances by resolved capabilities and provider configuration."""
 
     def __init__(self, config_store: ConfigStore, *, host: str = "library") -> None:
         self.config_store = config_store
@@ -68,19 +70,15 @@ class RuntimeFactory:
             "extensions": asdict(config.dojo_extensions),
             "tasks": asdict(config.tasks),
             "chat_cache": asdict(config.chat_cache),
+            # The first configured provider is the fallback when no default is set.
+            "llm_provider": yaml.safe_dump(asdict(config.llm_provider), sort_keys=False),
         }
         return hashlib.sha256(json.dumps(graph, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     def for_profile(self, profile: str = "default") -> "Runtime":
-        from dojoagents.config.loader import _deep_merge, _to_config
+        from dojoagents.config.loader import _to_config
 
-        raw = self.config_store._load_raw()
-        profiles = self.config_store.raw().get("profiles", {})
-        override = profiles.get(profile, {}) if isinstance(profiles, dict) else {}
-        if profile != "default" and not isinstance(override, dict):
-            raise ValueError(f"profile {profile!r} must be a mapping")
-        resolved_raw = _deep_merge(raw, override if isinstance(override, dict) else {})
-        resolved_raw.pop("profiles", None)
+        resolved_raw = self.config_store._resolve_raw(self.config_store.raw(), profile=profile)
         snapshot = _to_config(
             resolved_raw,
             base_dir=self.config_store.path.parent.resolve(),
