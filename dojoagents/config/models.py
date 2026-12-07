@@ -24,6 +24,7 @@ class LLMProviderConfig:
     context_window: int | None = None
     connect_timeout: float | None = None
     max_retries: int = 5
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

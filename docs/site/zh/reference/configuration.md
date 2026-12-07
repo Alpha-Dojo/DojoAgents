@@ -14,6 +14,8 @@ OpenAI 兼容供应商（含 Qwen）的 `max_retries` 必须是非负整数，�
 
 ## 示例
 
+供应商专用设置放在 `llm_provider.providers.<name>.options` 下。Gemini 适配器始终按增量解析 Google Gemini 和 Vertex AI 官方端点的流式响应。自定义端点可通过 `options.stream_format` 选择合并方式，透传 Gemini 分片时设为 `delta`，返回累计分片时设为 `snapshot`。自定义端点省略该设置时，通过 `generateContent` 返回完整响应。
+
 OpenAI 兼容供应商可设置 `connect_timeout`（秒，有限正数）仅覆盖建立连接阶段的超时；省略时沿用 SDK 默认值。Chat、上下文压缩及 Strands 客户端共用此配置，读取/写入/连接池等待超时与重试次数保持原设置。
 
 ```yaml
