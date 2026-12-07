@@ -9,9 +9,9 @@ from typing import Any, Mapping
 from dojoagents.agent.loop import AgentLoop
 from dojoagents.agent.session_manager import DojoAgentSessionManager
 from dojoagents.agent.provider_state import ProviderConversationState
-from dojoagents.agent.providers import OpenAICompatibleProvider, UnconfiguredLLMProvider
+from dojoagents.agent.provider_factory import build_llm_provider
+from dojoagents.agent.providers import UnconfiguredLLMProvider
 from dojoagents.config.loader import resolve_provider_config
-from dojoagents.agent.gemini_provider import GeminiNativeProvider
 from dojoagents.config.loader import ConfigStore
 from dojoagents.config.models import AgentsConfig
 from dojoagents.cron.jobs import JobStore
@@ -294,7 +294,6 @@ class Runtime:
     async def _build_harness_agent(self) -> AgentLoop:
         """Resolve the generic AgentLoop from the frozen capability graph."""
 
-        from dojoagents.agent.providers import OpenAICompatibleProvider, UnconfiguredLLMProvider
         from dojoagents.harnesses.decisions import ToolControlDecision
         from dojoagents.harnesses.runtime import HarnessRuntime
         from dojoagents.memory.manager import MemoryManager
@@ -485,24 +484,8 @@ class Runtime:
         if provider_cfg is None:
             llm_provider: Any = UnconfiguredLLMProvider()
             model = self.config.agent.model or "unconfigured"
-        elif provider_name == "gemini":
-            llm_provider = GeminiNativeProvider(
-                api_key=provider_cfg.api_key,
-                api_key_env=provider_cfg.api_key_env,
-                base_url=provider_cfg.base_url,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            model = self.config.agent.model or provider_cfg.model
         else:
-            llm_provider = OpenAICompatibleProvider(
-                api_key=provider_cfg.api_key,
-                base_url=provider_cfg.base_url,
-                author=provider_cfg.author,
-                max_retries=provider_cfg.max_retries,
-                connect_timeout=provider_cfg.connect_timeout,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            llm_provider.name = provider_name or "openai"
+            llm_provider = build_llm_provider(provider_name, provider_cfg)
             model = self.config.agent.model or provider_cfg.model
         agent_config = replace(self.config.agent, model=model or "unconfigured")
         memory_worker = SessionMemorySyncWorker(self.session_service, memory) if self.config.sessions.sync_memory else None
@@ -762,31 +745,8 @@ class Runtime:
         if provider_cfg is None:
             provider = UnconfiguredLLMProvider()
             LOGGER.info("Runtime started without LLM provider configuration")
-        elif provider_name == "gemini":
-            provider = GeminiNativeProvider(
-                api_key=provider_cfg.api_key,
-                api_key_env=provider_cfg.api_key_env,
-                base_url=provider_cfg.base_url,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            LOGGER.info(
-                "Runtime selected LLM provider: provider=%s implementation=%s model=%s base_url=%s api_key_present=%s",
-                provider_name,
-                type(provider).__name__,
-                provider_cfg.model,
-                getattr(provider_cfg, "base_url", None),
-                bool(getattr(provider_cfg, "api_key", None) or getattr(provider_cfg, "api_key_env", None)),
-            )
         else:
-            provider = OpenAICompatibleProvider(
-                api_key=provider_cfg.api_key,
-                base_url=provider_cfg.base_url,
-                author=provider_cfg.author,
-                max_retries=provider_cfg.max_retries,
-                connect_timeout=provider_cfg.connect_timeout,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            provider.name = provider_name or "openai"
+            provider = build_llm_provider(provider_name, provider_cfg)
             LOGGER.info(
                 "Runtime selected LLM provider: provider=%s implementation=%s model=%s base_url=%s api_key_present=%s",
                 provider_name,

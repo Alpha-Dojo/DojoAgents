@@ -2122,7 +2122,7 @@ class AgentLoop:
                     [dict(message) for message in agent.messages[turn_message_start:]],
                 )
             else:
-                if event_sink is not None:
+                if event_sink is not None and canonical_run is None:
                     event_sink.error(str(target_exc))
                 raise
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any, Callable
 
 import httpx
@@ -9,11 +10,19 @@ import httpx
 from dojoagents.agent.multimodal import openai_content_to_gemini_parts
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.events import emit_stream_delta
+from dojoagents.agent.telemetry import LLMCallEvent, emit
 from dojoagents.agent.provider_state import ProviderConversationState
+from dojoagents.agent.providers import ProviderReadTimeout, is_event_stream, log_model_request, model_request_log
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
 from dojoagents.logging import LOGGER
 
 _DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+
+class GeminiHTTPError(RuntimeError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Gemini API request failed (HTTP {status_code})")
+        self.status_code = status_code
 
 
 def _normalize_base_url(base_url: str | None) -> str:
@@ -270,19 +279,17 @@ def _merge_args_value(existing: Any, new_value: Any) -> Any:
     return existing
 
 
-def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, Any]) -> dict[str, Any]:
-    if aggregate is None:
-        return _as_dict(payload)
-
-    merged = _as_dict(aggregate)
-    payload_dict = _as_dict(payload)
-
-    payload_candidates = payload_dict.get("candidates")
+def _merge_stream_payload(
+    aggregate: dict[str, Any], payload: dict[str, Any], active_parts: dict[tuple[int, int], dict[str, Any]]
+) -> list[tuple[bool, str]]:
+    """Merge native parts and return (is_thought, new_text) in delivery order."""
+    deltas: list[tuple[bool, str]] = []
+    payload_candidates = payload.get("candidates")
     if isinstance(payload_candidates, list) and payload_candidates:
-        merged_candidates = merged.setdefault("candidates", [])
+        merged_candidates = aggregate.setdefault("candidates", [])
         if not isinstance(merged_candidates, list):
             merged_candidates = []
-            merged["candidates"] = merged_candidates
+            aggregate["candidates"] = merged_candidates
         for idx, candidate in enumerate(payload_candidates):
             if not isinstance(candidate, dict):
                 continue
@@ -317,17 +324,35 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
                     for part_idx, part in enumerate(content_value):
                         if not isinstance(part, dict):
                             continue
-                        while len(target_parts) <= part_idx:
-                            target_parts.append({})
-                        target_part = target_parts[part_idx]
-                        if not isinstance(target_part, dict):
+                        slot = (idx, part_idx)
+                        target_part = active_parts.get(slot)
+                        text = part.get("text")
+                        is_thought = bool(part.get("thought"))
+                        previous_text = target_part.get("text") if target_part is not None else None
+                        if isinstance(text, str) and isinstance(previous_text, str) and not (text.startswith(previous_text) or previous_text.startswith(text)):
+                            # A new fragment follows any intervening parts. A cumulative update stays in its slot.
+                            last_channel_part = next(
+                                (item for item in reversed(target_parts) if isinstance(item.get("text"), str) and bool(item.get("thought")) == is_thought),
+                                None,
+                            )
+                            if last_channel_part is not target_part:
+                                target_part = None
+                        # A chunk-local position can switch from thinking to text (or to a tool).
+                        # Start a native part so flags and signatures stay with their original content.
+                        if target_part is None or (
+                            isinstance(text, str) and ("functionCall" in target_part or is_thought != bool(target_part.get("thought")))
+                        ) or ("functionCall" in part and "text" in target_part):
                             target_part = {}
-                            target_parts[part_idx] = target_part
+                            target_parts.append(target_part)
+                            active_parts[slot] = target_part
                         for part_key, part_value in part.items():
                             if part_key == "text":
-                                merged_text = _merge_text_value(target_part.get("text"), part_value)
+                                previous = target_part.get("text", "")
+                                merged_text = _merge_text_value(previous, part_value)
                                 if merged_text is not None:
                                     target_part["text"] = merged_text
+                                    if idx == 0 and len(merged_text) > len(previous):
+                                        deltas.append((is_thought, merged_text[len(previous):]))
                                 continue
                             if part_key == "functionCall" and isinstance(part_value, dict):
                                 target_fc = target_part.setdefault("functionCall", {})
@@ -342,11 +367,11 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
                                 continue
                             target_part[part_key] = part_value
 
-    for top_key, top_value in payload_dict.items():
+    for top_key, top_value in payload.items():
         if top_key == "candidates":
             continue
-        merged[top_key] = top_value
-    return merged
+        aggregate[top_key] = top_value
+    return deltas
 
 
 async def _iter_sse_payloads(response: Any) -> Any:
@@ -378,27 +403,13 @@ async def _iter_sse_payloads(response: Any) -> Any:
 
 
 async def _emit_stream_deltas(
-    payload: dict[str, Any],
+    deltas: list[tuple[bool, str]],
     *,
     stream_callback: Callable[[str], None] | None,
     event_sink: Any,
-    seen_text_lengths: dict[int, int],
-    seen_reasoning_lengths: dict[int, int],
     reasoning_started: bool,
 ) -> bool:
-    for idx, part in enumerate(_iter_candidate_parts(payload)):
-        text = part.get("text")
-        if not isinstance(text, str) or not text:
-            continue
-        is_reasoning = bool(part.get("thought"))
-        seen_lengths = seen_reasoning_lengths if is_reasoning else seen_text_lengths
-        previous_length = seen_lengths.get(idx, 0)
-        if len(text) < previous_length:
-            previous_length = 0
-        if len(text) <= previous_length:
-            continue
-        delta = text[previous_length:]
-        seen_lengths[idx] = len(text)
+    for is_reasoning, delta in deltas:
         if event_sink is not None:
             await event_sink.wait_for_capacity()
         if is_reasoning:
@@ -428,18 +439,17 @@ def _parse_response_payload(
     parts = content_dict.get("parts")
     parts_list = parts if isinstance(parts, list) else []
 
-    text_parts: list[str] = []
-    reasoning_parts: list[str] = []
+    text_parts: list[tuple[bool, str]] = []
     tool_calls: list[ToolCall] = []
 
     for idx, part in enumerate(parts_list):
         if not isinstance(part, dict):
             continue
-        if part.get("thought") and isinstance(part.get("text"), str):
-            reasoning_parts.append(part["text"])
-            continue
         if isinstance(part.get("text"), str):
-            text_parts.append(part["text"])
+            is_thought = bool(part.get("thought"))
+            text_parts.append((is_thought, part["text"]))
+            if is_thought:
+                continue
         function_call = part.get("functionCall")
         if not isinstance(function_call, dict):
             continue
@@ -482,13 +492,11 @@ def _parse_response_payload(
                 native_model_content=content_dict,
             )
 
-    result_text = "".join(text_parts)
-    if tool_calls:
-        result_text = ""
+    result_text = "" if tool_calls else "".join(text for thought, text in text_parts if not thought)
 
     result_metadata: dict[str, Any] = {
         "provider": "gemini",
-        "reasoning_content": "".join(reasoning_parts),
+        "reasoning_content": "".join(text for thought, text in text_parts if thought),
     }
     usage = _extract_usage(payload)
     if usage is not None:
@@ -534,18 +542,6 @@ class GeminiNativeProvider:
         provider_state = invocation_state.get("_dojo_provider_state")
         if not isinstance(provider_state, ProviderConversationState):
             provider_state = None
-        LOGGER.info(
-            "GeminiNativeProvider.chat start: model=%s session_id=%s stream=%s tools=%d messages=%d event_sink=%s provider_state=%s base_url=%s",
-            model,
-            session_id,
-            stream,
-            len(tools),
-            len(messages),
-            bool(invocation_state.get("_dojo_event_sink")),
-            provider_state is not None,
-            self.base_url,
-        )
-
         body = _messages_to_gemini_request(
             messages,
             tools=tools,
@@ -556,138 +552,188 @@ class GeminiNativeProvider:
         )
         event_sink = invocation_state.get("_dojo_event_sink")
 
-        try:
-            async with httpx.AsyncClient(timeout=120.0, headers=self.extra_headers) as client:
-                allow_streaming = stream and not tools
-                if stream and tools:
-                    LOGGER.info(
-                        "GeminiNativeProvider switching to non-stream tool-planning request: model=%s session_id=%s tools=%d",
-                        model,
-                        session_id,
-                        len(tools),
-                    )
-                if allow_streaming:
-                    stream_url = f"{self.base_url}/models/{model}:streamGenerateContent"
-                    aggregate_payload: dict[str, Any] | None = None
-                    seen_text_lengths: dict[int, int] = {}
-                    seen_reasoning_lengths: dict[int, int] = {}
-                    reasoning_started = False
-                    chunk_count = 0
-                    text_delta_count = 0
-                    reasoning_delta_count = 0
-                    function_call_chunks = 0
-                    LOGGER.info(
-                        "GeminiNativeProvider opening streaming request: model=%s session_id=%s url=%s",
-                        model,
-                        session_id,
-                        stream_url,
-                    )
-                    async with client.stream("POST", stream_url, params={"alt": "sse", "key": self.api_key}, json=body) as response:
-                        response.raise_for_status()
-                        async for payload in _iter_sse_payloads(response):
-                            chunk_count += 1
-                            before_text = sum(seen_text_lengths.values())
-                            before_reasoning = sum(seen_reasoning_lengths.values())
-                            aggregate_payload = _merge_stream_payload(aggregate_payload, payload)
-                            chunk_function_calls = sum(1 for part in _iter_candidate_parts(payload) if isinstance(part.get("functionCall"), dict))
-                            if chunk_function_calls:
-                                function_call_chunks += 1
+        allow_streaming = stream and not tools
+        started_at = time.time()
+        with model_request_log(
+            self.name, model, metadata, requested=stream, effective=allow_streaming, tool_count=len(tools), max_attempts=1
+        ) as (context, started):
+            try:
+                headers = httpx.Headers(self.extra_headers)
+                headers["x-goog-api-key"] = self.api_key
+                async with httpx.AsyncClient(timeout=120.0, headers=headers) as client:
+                    context["attempt"] = 1
+                    log_model_request("llm_request_attempt", context)
+                    if allow_streaming:
+                        stream_url = f"{self.base_url}/models/{model}:streamGenerateContent"
+                        aggregate_payload: dict[str, Any] = {}
+                        active_parts: dict[tuple[int, int], dict[str, Any]] = {}
+                        emitted_chars = {False: 0, True: 0}
+                        buffered_channels: set[bool] = set()
+                        text_chars = reasoning_chars = 0
+                        reasoning_started = False
+                        chunk_count = 0
+                        text_delta_count = 0
+                        reasoning_delta_count = 0
+                        function_call_chunks = 0
+                        async with client.stream("POST", stream_url, params={"alt": "sse"}, json=body) as response:
+                            context["http_status"] = response.status_code
+                            response.raise_for_status()
+                            if not is_event_stream(response):
+                                raise ValueError("stream_invalid_content_type")
+                            log_model_request("llm_request_response", context)
+                            async for payload in _iter_sse_payloads(response):
+                                context["stream_opened"] = True
+                                chunk_count += 1
+                                parts = _iter_candidate_parts(payload)
+                                deltas = _merge_stream_payload(aggregate_payload, payload, active_parts)
+                                new_text = sum(len(text) for thought, text in deltas if not thought)
+                                new_reasoning = sum(len(text) for thought, text in deltas if thought)
+                                if context["ttfc_ms"] is None and new_text:
+                                    context["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
+                                chunk_function_calls = sum(1 for part in parts if isinstance(part.get("functionCall"), dict))
+                                if chunk_function_calls:
+                                    function_call_chunks += 1
+                                if len(buffered_channels) < 2:
+                                    channels = [bool(part.get("thought")) for (candidate, _), part in active_parts.items() if candidate == 0 and "functionCall" not in part]
+                                    # ponytail: Buffer each channel's multipart tail until EOF. Earlier-part updates would need replacement events.
+                                    buffered_channels.update(channel for channel in (False, True) if channels.count(channel) > 1)
+                                if True in buffered_channels and new_reasoning and event_sink is not None and not reasoning_started:
+                                    # Open the reasoning block before emitting the answer, even if its text is buffered.
+                                    await event_sink.wait_for_capacity()
+                                    event_sink.thinking_start()
+                                    reasoning_started = True
+                                live_deltas = [(thought, text) for thought, text in deltas if thought not in buffered_channels]
+                                reasoning_started = await _emit_stream_deltas(
+                                    live_deltas,
+                                    stream_callback=stream_callback,
+                                    event_sink=event_sink,
+                                    reasoning_started=reasoning_started,
+                                )
+                                for thought, text in live_deltas:
+                                    emitted_chars[thought] += len(text)
+                                text_chars += new_text
+                                reasoning_chars += new_reasoning
+                                if new_text:
+                                    text_delta_count += 1
+                                if new_reasoning:
+                                    reasoning_delta_count += 1
+                                if chunk_count <= 3 or new_text or new_reasoning:
+                                    LOGGER.debug(
+                                        "Gemini streaming chunk: model=%s session_id=%s chunk=%d text_chars=%d reasoning_chars=%d function_calls=%d has_candidates=%s",
+                                        model,
+                                        session_id,
+                                        chunk_count,
+                                        text_chars,
+                                        reasoning_chars,
+                                        chunk_function_calls,
+                                        bool(payload.get("candidates")),
+                                    )
+                        if not chunk_count:
+                            raise RuntimeError("Gemini returned an empty streaming response")
+                        if buffered_channels:
+                            remaining = []
+                            for part in _iter_candidate_parts(aggregate_payload):
+                                text = part.get("text")
+                                thought = bool(part.get("thought"))
+                                if thought in buffered_channels and isinstance(text, str):
+                                    sent = emitted_chars[thought]
+                                    emitted_chars[thought] = max(0, sent - len(text))
+                                    if sent < len(text):
+                                        remaining.append((thought, text[sent:]))
                             reasoning_started = await _emit_stream_deltas(
-                                payload,
+                                remaining,
                                 stream_callback=stream_callback,
                                 event_sink=event_sink,
-                                seen_text_lengths=seen_text_lengths,
-                                seen_reasoning_lengths=seen_reasoning_lengths,
                                 reasoning_started=reasoning_started,
                             )
-                            after_text = sum(seen_text_lengths.values())
-                            after_reasoning = sum(seen_reasoning_lengths.values())
-                            if after_text > before_text:
-                                text_delta_count += 1
-                            if after_reasoning > before_reasoning:
-                                reasoning_delta_count += 1
-                            if chunk_count <= 3 or after_text > before_text or after_reasoning > before_reasoning:
-                                LOGGER.debug(
-                                    "Gemini streaming chunk: model=%s session_id=%s chunk=%d text_chars=%d reasoning_chars=%d function_calls=%d has_candidates=%s",
-                                    model,
-                                    session_id,
-                                    chunk_count,
-                                    after_text,
-                                    after_reasoning,
-                                    chunk_function_calls,
-                                    bool(payload.get("candidates")),
-                                )
-                    if aggregate_payload is None:
-                        raise RuntimeError("Gemini returned an empty streaming response")
-                    result = _parse_response_payload(
-                        aggregate_payload,
-                        provider_state=provider_state,
-                        session_id=session_id,
-                        model=model,
-                    )
-                    if reasoning_started:
-                        if event_sink is not None:
-                            await event_sink.wait_for_capacity()
-                            event_sink.thinking_end()
-                        result.metadata["reasoning_streamed"] = True
-                    LOGGER.info(
-                        "GeminiNativeProvider streaming response complete: model=%s session_id=%s chunks=%d text_delta_chunks=%d reasoning_delta_chunks=%d final_content_len=%d tool_calls=%d reasoning_len=%d",  # noqa
-                        model,
-                        session_id,
-                        chunk_count,
-                        text_delta_count,
-                        reasoning_delta_count,
-                        len(result.content or ""),
-                        len(result.tool_calls),
-                        len(str(result.metadata.get("reasoning_content") or "")),
-                    )
-                    if function_call_chunks:
+                        result = _parse_response_payload(
+                            aggregate_payload,
+                            provider_state=provider_state,
+                            session_id=session_id,
+                            model=model,
+                        )
+                        if reasoning_started:
+                            if event_sink is not None:
+                                await event_sink.wait_for_capacity()
+                                event_sink.thinking_end()
+                            result.metadata["reasoning_streamed"] = True
                         LOGGER.info(
-                            "GeminiNativeProvider observed function calls in streaming response: model=%s session_id=%s chunks_with_function_calls=%d aggregated_tool_calls=%d",
+                            "GeminiNativeProvider streaming response complete: model=%s session_id=%s chunks=%d text_delta_chunks=%d reasoning_delta_chunks=%d final_content_len=%d tool_calls=%d reasoning_len=%d",  # noqa
                             model,
                             session_id,
-                            function_call_chunks,
+                            chunk_count,
+                            text_delta_count,
+                            reasoning_delta_count,
+                            len(result.content or ""),
                             len(result.tool_calls),
+                            len(str(result.metadata.get("reasoning_content") or "")),
                         )
-                    return result
+                        if function_call_chunks:
+                            LOGGER.info(
+                                "GeminiNativeProvider observed function calls in streaming response: model=%s session_id=%s chunks_with_function_calls=%d aggregated_tool_calls=%d",
+                                model,
+                                session_id,
+                                function_call_chunks,
+                                len(result.tool_calls),
+                            )
+                    else:
+                        url = f"{self.base_url}/models/{model}:generateContent"
+                        response = await client.post(url, json=body)
+                        context["http_status"] = response.status_code
+                        response.raise_for_status()
+                        log_model_request("llm_request_response", context)
+            except httpx.ReadTimeout:
+                error = ProviderReadTimeout(self.name, "Gemini 响应超时")
+                LOGGER.warning("%s: model=%s session_id=%s", error, model, session_id)
+                raise error from None
+            except httpx.HTTPStatusError as exc:
+                # Provider bodies and HTTP exceptions can echo credentials. Only retain safe fields.
+                if exc.response.is_stream_consumed:
+                    max_context, requested = parse_context_length_error(exc.response.text)
+                    if max_context is not None or requested is not None:
+                        raise ContextLengthExceededError(
+                            "Gemini API context length exceeded", max_context=max_context, requested_tokens=requested
+                        ) from None
+                error = GeminiHTTPError(exc.response.status_code)
+                LOGGER.warning("%s", error)
+                raise error from None
+            except Exception as exc:
+                if self.api_key in str(exc):
+                    LOGGER.warning("Gemini API request failed (%s)", type(exc).__name__)
+                    raise RuntimeError("Gemini API request failed") from None
+                LOGGER.exception("Error calling Gemini API")
+                raise
 
-                url = f"{self.base_url}/models/{model}:generateContent"
+            if not allow_streaming:
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Gemini returned a non-object response")
+                result = _parse_response_payload(
+                    payload,
+                    provider_state=provider_state,
+                    session_id=session_id,
+                    model=model,
+                )
                 LOGGER.info(
-                    "GeminiNativeProvider sending non-stream request: model=%s session_id=%s url=%s tools=%d",
+                    "GeminiNativeProvider non-stream response complete: model=%s session_id=%s content_len=%d tool_calls=%d reasoning_len=%d usage_available=%s",
                     model,
                     session_id,
-                    url,
-                    len(tools),
+                    len(result.content or ""),
+                    len(result.tool_calls),
+                    len(str(result.metadata.get("reasoning_content") or "")),
+                    "usage" in result.metadata,
                 )
-                response = await client.post(url, params={"key": self.api_key}, json=body)
-                response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            err_text = exc.response.text
-            max_context, requested = parse_context_length_error(err_text)
-            if max_context is not None or requested is not None:
-                raise ContextLengthExceededError(err_text, max_context=max_context, requested_tokens=requested) from exc
-            LOGGER.exception("Error calling Gemini API: %s", err_text)
-            raise
-        except Exception:
-            LOGGER.exception("Error calling Gemini API")
-            raise
 
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("Gemini returned a non-object response")
-        result = _parse_response_payload(
-            payload,
-            provider_state=provider_state,
-            session_id=session_id,
-            model=model,
-        )
-        LOGGER.info(
-            "GeminiNativeProvider non-stream response complete: model=%s session_id=%s content_len=%d tool_calls=%d reasoning_len=%d usage_available=%s",
-            model,
-            session_id,
-            len(result.content or ""),
-            len(result.tool_calls),
-            len(str(result.metadata.get("reasoning_content") or "")),
-            "usage" in result.metadata,
+        emit(
+            LLMCallEvent(
+                run_id=context["run_id"],
+                invocation_id=context["invocation_id"],
+                provider=self.name,
+                model=model,
+                started_at=started_at,
+                request_ms=int((time.perf_counter() - started) * 1000),
+                ttfc_ms=context["ttfc_ms"],
+                usage=result.metadata.get("usage"),
+            )
         )
         return result

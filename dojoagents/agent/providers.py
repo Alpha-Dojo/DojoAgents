@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager
 
 import anyio
 from urllib.parse import urlsplit, urlunsplit
@@ -45,11 +46,61 @@ def redact_provider_response(value: Any, secret: str = "") -> Any:
     return value
 
 
-def _log_model_request(event: str, context: dict, *, level: int = logging.INFO, **fields) -> None:
+@contextmanager
+def model_request_log(provider: str, model: str, metadata: dict | None, *, requested: bool, effective: bool, tool_count: int, max_attempts: int):
+    from dojoagents.agent.usage import active_invocation
+
+    pending = active_invocation.get()
+    metadata = metadata or {}
+    context = {
+        "invocation_id": pending.invocation_id if pending else "",
+        "call_id": "llm-" + uuid.uuid4().hex,
+        "provider": provider,
+        "model": model,
+        "run_id": current_run_id(),
+        "session_id": getattr(metadata.get("_dojo_request"), "session_id", "") or metadata.get("session_id", ""),
+        "max_attempts": max_attempts,
+        "attempt": 0,
+        "stream_requested": requested,
+        "stream_effective": effective,
+        "stream_opened": False,
+        "declared_tool_count": tool_count,
+        "ttfc_ms": None,
+    }
+    started = time.perf_counter()
+    try:
+        yield context, started
+    except BaseException as exc:
+        context["error_type"] = type(exc).__name__
+        outcome = "cancelled" if isinstance(exc, anyio.get_cancelled_exc_class()) else "failed"
+        raise
+    else:
+        # Raw receipts may return a non-success HTTP status without raising.
+        outcome = "failed" if (context.get("http_status") or 0) >= 400 else "succeeded"
+    finally:
+        if pending is not None:
+            pending.model_request = {
+                "stream_requested": requested,
+                "stream_effective": effective,
+                "stream_opened": context["stream_opened"],
+                "declared_tool_count": tool_count,
+                "ttfc_ms": context["ttfc_ms"],
+            }
+        log_model_request(
+            "llm_request_end",
+            context,
+            level=logging.INFO if outcome == "succeeded" else logging.WARNING,
+            outcome=outcome,
+            elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+
+
+def log_model_request(event: str, context: dict, *, level: int = logging.INFO, **fields) -> None:
     data = {**context, **fields, "event": event}
     emit(
         LLMRequestEvent(
             run_id=context["run_id"],
+            invocation_id=context["invocation_id"],
             provider=context["provider"],
             model=context["model"],
             event=event,
@@ -96,6 +147,23 @@ def _model_retry_delay(error: Exception, attempt: int) -> float | None:
     if delay is not None and math.isfinite(delay) and delay > 0:
         return delay if delay <= 60 else None
     return min(0.5 * 2 ** min(attempt - 1, 4), 8) * random.uniform(0.75, 1)
+
+
+def is_event_stream(response: httpx.Response) -> bool:
+    return response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+
+
+class ProviderReadTimeout(httpx.ReadTimeout):
+    """Read timeout with a safe diagnostic supplied by the provider adapter."""
+
+    code = "model_provider_read_timeout"
+
+    def __init__(self, provider: str, message: str) -> None:
+        super().__init__(message)
+        self.provider = provider
+
+    def to_payload(self) -> dict[str, str]:
+        return {"code": self.code, "type": "ReadTimeout", "provider": self.provider, "message": str(self)}
 
 
 class _ResponseLimitError(ValueError):
@@ -458,7 +526,7 @@ class OpenAICompatibleProvider:
             for key in ("http_status", "error_type", "retryable", "retry_exhausted"):
                 context.pop(key, None)
             started = time.perf_counter()
-            _log_model_request("llm_request_attempt", context)
+            log_model_request("llm_request_attempt", context)
             try:
                 response = await create(**create_kwargs)
             except Exception as exc:
@@ -475,7 +543,7 @@ class OpenAICompatibleProvider:
                 if delay is None:
                     context.update(retryable=False, stop_reason="retry_after_exceeds_limit")
                     raise
-                _log_model_request(
+                log_model_request(
                     "llm_request_retry",
                     context,
                     level=logging.WARNING,
@@ -487,7 +555,12 @@ class OpenAICompatibleProvider:
             else:
                 status = getattr(response, "status_code", None)
                 context["http_status"] = status if type(status) is int else 200
-                _log_model_request("llm_request_response", context, attempt_elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
+                if create_kwargs.get("stream"):
+                    http_response = getattr(response, "response", None)
+                    if http_response is not None and not is_event_stream(http_response):
+                        await response.close()
+                        raise OpenAIStreamError("stream_invalid_content_type")
+                log_model_request("llm_request_response", context, attempt_elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
                 return response
 
     async def _raw_completion(self, client, create_kwargs, request_context) -> LLMResult:
@@ -665,7 +738,7 @@ class OpenAICompatibleProvider:
             client = self._client(read_timeout=read_timeout, diagnostics=metrics, skip_error_body=True)
             async with client.chat.completions.with_streaming_response.create(model=self._model_name(model), messages=messages, stream=True, **options) as response:
                 metrics["http_status"] = response.status_code
-                if not 200 <= response.status_code < 300 or response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
+                if not 200 <= response.status_code < 300 or not is_event_stream(response):
                     raise OpenAIStreamError("stream_invalid_content_type")
                 return await _collect_completion_events(_iter_sse_lines(response.iter_bytes()), max_content_bytes, metrics, started)
         except APIStatusError as exc:
@@ -713,262 +786,260 @@ class OpenAICompatibleProvider:
         client = self._client()
         actual_model = self._model_name(model)
 
-        request_context = {
-            "call_id": "llm-" + uuid.uuid4().hex,
-            "provider": self.name,
-            "model": actual_model,
-            "run_id": current_run_id(),
-            "session_id": getattr((metadata or {}).get("_dojo_request"), "session_id", "") or (metadata or {}).get("session_id", ""),
-            "max_attempts": self.max_retries + 1,
-            "attempt": 0,
-            "stream_opened": False,
-        }
-        outcome = "failed"
-        call_started = time.perf_counter()
         try:
-            request_started = time.perf_counter()
-            request_started_wall = time.time()
-            try:
-                create_kwargs: dict[str, Any] = {
-                    "model": actual_model,
-                    "messages": messages,
-                    "tools": [{"type": "function", "function": tool} for tool in tools] or None,
-                    "stream": stream,
-                }
-                create_kwargs.update(options)
-                if include_raw_response:
-                    result = await self._raw_completion(client, create_kwargs, request_context)
-                    outcome = "succeeded" if result.metadata["raw_response"]["http_status"] < 400 else "failed"
-                    return result
-                response = await self._request_with_retries(client, create_kwargs, request_context)
-                request_context["stream_opened"] = stream
-            except Exception as e:
-                err_msg = str(e)
-                max_context, requested = parse_context_length_error(err_msg)
-                if max_context is not None or requested is not None:
-                    LOGGER.warning(
-                        "Context length exceeded for model %s: max=%s requested=%s",
-                        model,
-                        max_context,
-                        requested,
-                    )
-                    raise ContextLengthExceededError(
-                        err_msg,
-                        max_context=max_context,
-                        requested_tokens=requested,
-                    ) from e
-                raise
+            with model_request_log(
+                self.name, actual_model, metadata, requested=stream, effective=stream, tool_count=len(tools), max_attempts=self.max_retries + 1
+            ) as (request_context, call_started):
+                request_started = time.perf_counter()
+                request_started_wall = time.time()
+                try:
+                    create_kwargs: dict[str, Any] = {
+                        "model": actual_model,
+                        "messages": messages,
+                        "tools": [{"type": "function", "function": tool} for tool in tools] or None,
+                        "stream": stream,
+                    }
+                    create_kwargs.update(options)
+                    if include_raw_response:
+                        return await self._raw_completion(client, create_kwargs, request_context)
+                    response = await self._request_with_retries(client, create_kwargs, request_context)
+                except Exception as e:
+                    err_msg = str(e)
+                    max_context, requested = parse_context_length_error(err_msg)
+                    if max_context is not None or requested is not None:
+                        LOGGER.warning(
+                            "Context length exceeded for model %s: max=%s requested=%s",
+                            model,
+                            max_context,
+                            requested,
+                        )
+                        raise ContextLengthExceededError(
+                            err_msg,
+                            max_context=max_context,
+                            requested_tokens=requested,
+                        ) from e
+                    raise
 
-            if stream:
-                full_content = []
-                full_reasoning = []
-                tool_calls_buffer: dict[int, dict[str, Any]] = {}
-                stream_usage: dict[str, int] | None = None
-                event_sink = (metadata or {}).get("_dojo_event_sink")
-                reasoning_started = False
-                reasoning_ended = False
-                content_started = False
-                coalesce = getattr((metadata or {}).get("_dojo_request"), "channel", None) == "job"
-                pending_reasoning: list[str] = []
-                pending_text: list[str] = []
-                reasoning_chars = text_chars = 0
-                last_reasoning_flush = last_text_flush = time.monotonic()
-                # Stream timing markers must exist before the loop: they are read on
-                # every chunk, so a missing initializer raises UnboundLocalError.
-                first_chunk_at: float | None = None
-                first_content_at: float | None = None
-                last_chunk_at: float | None = None
+                if stream:
+                    full_content = []
+                    full_reasoning = []
+                    tool_calls_buffer: dict[int, dict[str, Any]] = {}
+                    stream_usage: dict[str, int] | None = None
+                    event_sink = (metadata or {}).get("_dojo_event_sink")
+                    reasoning_started = False
+                    reasoning_ended = False
+                    content_started = False
+                    coalesce = getattr((metadata or {}).get("_dojo_request"), "channel", None) == "job"
+                    pending_reasoning: list[str] = []
+                    pending_text: list[str] = []
+                    reasoning_chars = text_chars = 0
+                    last_reasoning_flush = last_text_flush = time.monotonic()
+                    # Stream timing markers must exist before the loop: they are read on
+                    # every chunk, so a missing initializer raises UnboundLocalError.
+                    first_chunk_at: float | None = None
+                    first_content_at: float | None = None
+                    last_chunk_at: float | None = None
 
-                async def flush_reasoning() -> None:
-                    nonlocal reasoning_chars, last_reasoning_flush
-                    if pending_reasoning:
+                    async def flush_reasoning() -> None:
+                        nonlocal reasoning_chars, last_reasoning_flush
+                        if pending_reasoning:
+                            await event_sink.wait_for_capacity()
+                            event_sink.thinking_delta("".join(pending_reasoning))
+                            pending_reasoning.clear()
+                            reasoning_chars = 0
+                            last_reasoning_flush = time.monotonic()
+
+                    async def flush_text() -> None:
+                        nonlocal text_chars, last_text_flush
+                        if stream_callback is not None and pending_text:
+                            await emit_stream_delta(stream_callback, "".join(pending_text))
+                            pending_text.clear()
+                            text_chars = 0
+                            last_text_flush = time.monotonic()
+
+                    async for chunk in response:
+                        request_context["stream_opened"] = True
+                        chunk_usage = getattr(chunk, "usage", None)
+                        if chunk_usage is not None:
+                            stream_usage = self._usage_dict(chunk_usage)
+                        if not chunk.choices:
+                            continue
+                        last_chunk_at = time.perf_counter()
+                        if first_chunk_at is None:
+                            # Reasoning chunks count as the first token: users still wait
+                            # for them, and providers bill them.
+                            first_chunk_at = last_chunk_at
+                        choice = chunk.choices[0]
+                        delta = choice.delta
+                        if delta.content and request_context["ttfc_ms"] is None:
+                            request_context["ttfc_ms"] = int((last_chunk_at - call_started) * 1000)
+                        if event_sink is not None:
+                            await event_sink.wait_for_capacity()
+                        reasoning_delta = getattr(delta, "reasoning_content", None) or (
+                            delta.model_extra.get("reasoning_content") if hasattr(delta, "model_extra") and delta.model_extra else None
+                        )
+                        if reasoning_delta:
+                            full_reasoning.append(reasoning_delta)
+                            if event_sink is not None and not content_started:
+                                if not reasoning_started:
+                                    event_sink.thinking_start()
+                                    reasoning_started = True
+                                if coalesce:
+                                    pending_reasoning.append(reasoning_delta)
+                                    reasoning_chars += len(reasoning_delta)
+                                    if reasoning_chars >= 1024 or time.monotonic() - last_reasoning_flush >= 0.05:
+                                        await flush_reasoning()
+                                else:
+                                    event_sink.thinking_delta(reasoning_delta)
+                        content_delta = delta.content or ""
+                        if content_delta:
+                            if first_content_at is None:
+                                first_content_at = time.perf_counter()
+                            if event_sink is not None and reasoning_started and not reasoning_ended:
+                                await flush_reasoning()
+                                event_sink.thinking_end()
+                                reasoning_ended = True
+                            content_started = True
+                            full_content.append(content_delta)
+                            if stream_callback is not None:
+                                if coalesce:
+                                    pending_text.append(content_delta)
+                                    text_chars += len(content_delta)
+                                    if text_chars >= 1024 or time.monotonic() - last_text_flush >= 0.05:
+                                        await flush_text()
+                                else:
+                                    await emit_stream_delta(stream_callback, content_delta)
+                        if delta.tool_calls:
+                            for tc_delta in delta.tool_calls:
+                                idx = tc_delta.index
+                                if idx not in tool_calls_buffer:
+                                    tool_calls_buffer[idx] = {"id": "", "name": "", "arguments": "", "metadata": {}}
+                                if tc_delta.id:
+                                    tool_calls_buffer[idx]["id"] = tc_delta.id
+                                if tc_delta.function and tc_delta.function.name:
+                                    tool_calls_buffer[idx]["name"] = tc_delta.function.name
+                                if tc_delta.function and tc_delta.function.arguments:
+                                    tool_calls_buffer[idx]["arguments"] += tc_delta.function.arguments
+                                tool_calls_buffer[idx]["metadata"].update(_extract_tool_call_metadata(tc_delta, self.name))
+
+                    if not request_context["stream_opened"]:
+                        raise OpenAIStreamError("stream_no_events")
+                    await flush_reasoning()
+                    await flush_text()
+                    if event_sink is not None and reasoning_started and not reasoning_ended:
                         await event_sink.wait_for_capacity()
-                        event_sink.thinking_delta("".join(pending_reasoning))
-                        pending_reasoning.clear()
-                        reasoning_chars = 0
-                        last_reasoning_flush = time.monotonic()
-
-                async def flush_text() -> None:
-                    nonlocal text_chars, last_text_flush
-                    if stream_callback is not None and pending_text:
-                        await emit_stream_delta(stream_callback, "".join(pending_text))
-                        pending_text.clear()
-                        text_chars = 0
-                        last_text_flush = time.monotonic()
-
-                async for chunk in response:
-                    chunk_usage = getattr(chunk, "usage", None)
-                    if chunk_usage is not None:
-                        stream_usage = self._usage_dict(chunk_usage)
-                    if not chunk.choices:
-                        continue
-                    last_chunk_at = time.perf_counter()
-                    if first_chunk_at is None:
-                        # Reasoning chunks count as the first token: users still wait
-                        # for them, and providers bill them.
-                        first_chunk_at = last_chunk_at
-                    choice = chunk.choices[0]
-                    delta = choice.delta
-                    if event_sink is not None:
-                        await event_sink.wait_for_capacity()
-                    reasoning_delta = getattr(delta, "reasoning_content", None) or (
-                        delta.model_extra.get("reasoning_content") if hasattr(delta, "model_extra") and delta.model_extra else None
-                    )
-                    if reasoning_delta:
-                        full_reasoning.append(reasoning_delta)
-                        if event_sink is not None and not content_started:
-                            if not reasoning_started:
-                                event_sink.thinking_start()
-                                reasoning_started = True
-                            if coalesce:
-                                pending_reasoning.append(reasoning_delta)
-                                reasoning_chars += len(reasoning_delta)
-                                if reasoning_chars >= 1024 or time.monotonic() - last_reasoning_flush >= 0.05:
-                                    await flush_reasoning()
-                            else:
-                                event_sink.thinking_delta(reasoning_delta)
-                    content_delta = delta.content or ""
-                    if content_delta:
-                        if first_content_at is None:
-                            first_content_at = time.perf_counter()
-                        if event_sink is not None and reasoning_started and not reasoning_ended:
-                            await flush_reasoning()
-                            event_sink.thinking_end()
-                            reasoning_ended = True
-                        content_started = True
-                        full_content.append(content_delta)
-                        if stream_callback is not None:
-                            if coalesce:
-                                pending_text.append(content_delta)
-                                text_chars += len(content_delta)
-                                if text_chars >= 1024 or time.monotonic() - last_text_flush >= 0.05:
-                                    await flush_text()
-                            else:
-                                await emit_stream_delta(stream_callback, content_delta)
-                    if delta.tool_calls:
-                        for tc_delta in delta.tool_calls:
-                            idx = tc_delta.index
-                            if idx not in tool_calls_buffer:
-                                tool_calls_buffer[idx] = {"id": "", "name": "", "arguments": "", "metadata": {}}
-                            if tc_delta.id:
-                                tool_calls_buffer[idx]["id"] = tc_delta.id
-                            if tc_delta.function and tc_delta.function.name:
-                                tool_calls_buffer[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function and tc_delta.function.arguments:
-                                tool_calls_buffer[idx]["arguments"] += tc_delta.function.arguments
-                            tool_calls_buffer[idx]["metadata"].update(_extract_tool_call_metadata(tc_delta, self.name))
-
-                await flush_reasoning()
-                await flush_text()
-                if event_sink is not None and reasoning_started and not reasoning_ended:
-                    await event_sink.wait_for_capacity()
-                    event_sink.thinking_end()
-                    reasoning_ended = True
-                final_tool_calls = []
-                for idx, tc in sorted(tool_calls_buffer.items()):
-                    args_dict = {}
-                    if tc["arguments"].strip():
-                        try:
-                            args_dict = json.loads(tc["arguments"])
-                        except json.JSONDecodeError:
-                            args_dict = {"raw_arguments": tc["arguments"]}
-                    final_tool_calls.append(ToolCall(id=tc["id"], name=tc["name"], arguments=args_dict, metadata=dict(tc["metadata"])))
-                metadata: dict[str, Any] = {
-                    "provider": self.name,
-                    "reasoning_content": "".join(full_reasoning),
-                    # Prevent the Strands bridge from replaying final reasoning
-                    # after streamed answer deltas.
-                    "reasoning_streamed": bool(full_reasoning),
-                }
-                if stream_usage is not None:
-                    metadata["usage"] = stream_usage
-                else:
-                    metadata["usage_available"] = False
-                # Timing no longer rides a private metadata channel; the framework
-                # emits a neutral LLMCallEvent instead and the host persists it.
-                stream_ended = time.perf_counter()
-                timing: dict[str, int] = {"request_ms": int((stream_ended - request_started) * 1000)}
-                if first_chunk_at is not None:
-                    timing["ttft_ms"] = int((first_chunk_at - request_started) * 1000)
-                if first_content_at is not None:
-                    timing["ttfc_ms"] = int((first_content_at - request_started) * 1000)
-                if first_chunk_at is not None and last_chunk_at is not None:
-                    timing["decode_ms"] = int((last_chunk_at - first_chunk_at) * 1000)
-                # Framework-neutral telemetry event; the host decides how to persist
-                # it. run_id comes from the run-scoped context (see telemetry.py).
-                emit(
-                    LLMCallEvent(
-                        run_id=current_run_id(),
-                        model=actual_model,
-                        provider=self.name,
-                        started_at=request_started_wall,
-                        request_ms=timing.get("request_ms", 0),
-                        ttft_ms=timing.get("ttft_ms"),
-                        ttfc_ms=timing.get("ttfc_ms"),
-                        decode_ms=timing.get("decode_ms"),
-                        usage=stream_usage,
-                        status="succeeded",
-                    )
-                )
-                outcome = "succeeded"
-                return LLMResult(
-                    content="".join(full_content),
-                    tool_calls=final_tool_calls,
-                    metadata=metadata,
-                )
-            else:
-                message = response.choices[0].message
-                reasoning_content = getattr(message, "reasoning_content", None) or (
-                    message.model_extra.get("reasoning_content") if hasattr(message, "model_extra") and message.model_extra else None
-                )
-                final_tool_calls = []
-                if message.tool_calls:
-                    for tc in message.tool_calls:
+                        event_sink.thinking_end()
+                        reasoning_ended = True
+                    final_tool_calls = []
+                    for idx, tc in sorted(tool_calls_buffer.items()):
                         args_dict = {}
-                        if tc.function.arguments:
+                        if tc["arguments"].strip():
                             try:
-                                args_dict = json.loads(tc.function.arguments)
+                                args_dict = json.loads(tc["arguments"])
                             except json.JSONDecodeError:
-                                args_dict = {"raw_arguments": tc.function.arguments}
-                        final_tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args_dict, metadata=_extract_tool_call_metadata(tc, self.name)))
-                result_metadata: dict[str, Any] = {
-                    "provider": self.name,
-                    "reasoning_content": reasoning_content or "",
-                }
-                usage_dict = self._usage_dict(getattr(response, "usage", None))
-                if usage_dict is not None:
-                    result_metadata["usage"] = usage_dict
-                else:
-                    result_metadata["usage_available"] = False
-                emit(
-                    LLMCallEvent(
-                        run_id=current_run_id(),
-                        model=actual_model,
-                        provider=self.name,
-                        started_at=request_started_wall,
-                        request_ms=max(0, int((time.perf_counter() - request_started) * 1000)),
-                        usage=usage_dict,
-                        status="succeeded",
+                                args_dict = {"raw_arguments": tc["arguments"]}
+                        final_tool_calls.append(ToolCall(id=tc["id"], name=tc["name"], arguments=args_dict, metadata=dict(tc["metadata"])))
+                    metadata: dict[str, Any] = {
+                        "provider": self.name,
+                        "reasoning_content": "".join(full_reasoning),
+                        # Prevent the Strands bridge from replaying final reasoning
+                        # after streamed answer deltas.
+                        "reasoning_streamed": bool(full_reasoning),
+                    }
+                    if stream_usage is not None:
+                        metadata["usage"] = stream_usage
+                    else:
+                        metadata["usage_available"] = False
+                    # Timing no longer rides a private metadata channel; the framework
+                    # emits a neutral LLMCallEvent instead and the host persists it.
+                    stream_ended = time.perf_counter()
+                    timing: dict[str, int] = {"request_ms": int((stream_ended - request_started) * 1000)}
+                    if first_chunk_at is not None:
+                        timing["ttft_ms"] = int((first_chunk_at - request_started) * 1000)
+                    if first_content_at is not None:
+                        timing["ttfc_ms"] = int((first_content_at - request_started) * 1000)
+                    if first_chunk_at is not None and last_chunk_at is not None:
+                        timing["decode_ms"] = int((last_chunk_at - first_chunk_at) * 1000)
+                    # Framework-neutral telemetry event; the host decides how to persist
+                    # it. run_id comes from the run-scoped context (see telemetry.py).
+                    emit(
+                        LLMCallEvent(
+                            run_id=current_run_id(),
+                            invocation_id=request_context["invocation_id"],
+                            model=actual_model,
+                            provider=self.name,
+                            started_at=request_started_wall,
+                            request_ms=timing.get("request_ms", 0),
+                            ttft_ms=timing.get("ttft_ms"),
+                            ttfc_ms=timing.get("ttfc_ms"),
+                            decode_ms=timing.get("decode_ms"),
+                            usage=stream_usage,
+                            status="succeeded",
+                        )
                     )
-                )
-                outcome = "succeeded"
-                return LLMResult(
-                    content=message.content or "",
-                    tool_calls=final_tool_calls,
-                    metadata=result_metadata,
-                )
-        except BaseException as exc:
-            outcome = "cancelled" if isinstance(exc, anyio.get_cancelled_exc_class()) else "failed"
-            request_context["error_type"] = type(exc).__name__
+                    return LLMResult(
+                        content="".join(full_content),
+                        tool_calls=final_tool_calls,
+                        metadata=metadata,
+                    )
+                else:
+                    message = response.choices[0].message
+                    reasoning_content = getattr(message, "reasoning_content", None) or (
+                        message.model_extra.get("reasoning_content") if hasattr(message, "model_extra") and message.model_extra else None
+                    )
+                    final_tool_calls = []
+                    if message.tool_calls:
+                        for tc in message.tool_calls:
+                            args_dict = {}
+                            if tc.function.arguments:
+                                try:
+                                    args_dict = json.loads(tc.function.arguments)
+                                except json.JSONDecodeError:
+                                    args_dict = {"raw_arguments": tc.function.arguments}
+                            final_tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args_dict, metadata=_extract_tool_call_metadata(tc, self.name)))
+                    result_metadata: dict[str, Any] = {
+                        "provider": self.name,
+                        "reasoning_content": reasoning_content or "",
+                    }
+                    usage_dict = self._usage_dict(getattr(response, "usage", None))
+                    if usage_dict is not None:
+                        result_metadata["usage"] = usage_dict
+                    else:
+                        result_metadata["usage_available"] = False
+                    emit(
+                        LLMCallEvent(
+                            run_id=current_run_id(),
+                            invocation_id=request_context["invocation_id"],
+                            model=actual_model,
+                            provider=self.name,
+                            started_at=request_started_wall,
+                            request_ms=max(0, int((time.perf_counter() - request_started) * 1000)),
+                            usage=usage_dict,
+                            status="succeeded",
+                        )
+                    )
+                    return LLMResult(
+                        content=message.content or "",
+                        tool_calls=final_tool_calls,
+                        metadata=result_metadata,
+                    )
+        except Exception as exc:
+            # The SDK includes the upstream body in status errors. Callers log
+            # tracebacks, so discard a reflected key after retry decisions are final.
+            if self.api_key in str(exc):
+                from openai import APIStatusError
+
+                if isinstance(exc, APIStatusError):
+                    raise type(exc)(f"Model provider request failed (HTTP {exc.status_code})", response=exc.response, body=None) from None
+                if isinstance(exc, ContextLengthExceededError):
+                    raise ContextLengthExceededError(
+                        "Model provider context length exceeded", max_context=exc.max_context, requested_tokens=exc.requested_tokens
+                    ) from None
+                if isinstance(exc, httpx.RequestError):
+                    raise type(exc)("Model provider request failed") from None
+                raise RuntimeError("Model provider request failed") from None
             raise
         finally:
-            _log_model_request(
-                "llm_request_end",
-                request_context,
-                level=logging.INFO if outcome == "succeeded" else logging.WARNING,
-                outcome=outcome,
-                elapsed_ms=round((time.perf_counter() - call_started) * 1000, 1),
-            )
             with anyio.move_on_after(5, shield=True):
                 try:
                     await client.close()
