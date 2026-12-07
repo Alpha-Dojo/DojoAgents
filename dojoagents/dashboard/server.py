@@ -54,8 +54,7 @@ from dojoagents.dashboard.sse import (
 from dojoagents.dashboard.auth import get_session_principal
 from dojoagents.sessions.models import SessionPrincipal
 from dojoagents.config.loader import resolve_provider_config
-from dojoagents.agent.providers import OpenAICompatibleProvider
-from dojoagents.agent.gemini_provider import GeminiNativeProvider
+from dojoagents.agent.provider_factory import build_llm_provider
 from dojoagents.agent.model_context import ModelContextRegistry
 from dojoagents.agent.token_ledger import SessionTokenLedger
 from dojoagents.logging import LOGGER
@@ -155,23 +154,7 @@ def _sync_runtime_agent_from_config(runtime: Any, provider_name: str | None) -> 
         fallback = provider_name or getattr(config.llm_provider, "default", None)
         return (fallback or "default").strip()
 
-    if selected_provider == "gemini":
-        llm_provider = GeminiNativeProvider(
-            api_key=provider_cfg.api_key,
-            api_key_env=provider_cfg.api_key_env,
-            base_url=provider_cfg.base_url,
-            extra_headers=provider_cfg.extra_headers,
-        )
-    else:
-        llm_provider = OpenAICompatibleProvider(
-            api_key=provider_cfg.api_key,
-            base_url=provider_cfg.base_url,
-            author=provider_cfg.author,
-            max_retries=provider_cfg.max_retries,
-            connect_timeout=provider_cfg.connect_timeout,
-            extra_headers=provider_cfg.extra_headers,
-        )
-        llm_provider.name = selected_provider
+    llm_provider = build_llm_provider(selected_provider, provider_cfg)
     LOGGER.info(
         "Dashboard synced runtime agent provider: requested=%s selected=%s implementation=%s model=%s base_url=%s api_key_present=%s",
         provider_name,

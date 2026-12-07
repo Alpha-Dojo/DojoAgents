@@ -10,6 +10,7 @@ import anyio
 
 from dojoagents.agent.events import AgentEvent, AgentEventSink
 from dojoagents.agent.models import AgentResponse, ChatRequest
+from dojoagents.agent.providers import ProviderReadTimeout
 from dojoagents.harnesses.base import HarnessDescriptor
 from dojoagents.logging import LOGGER
 from dojoagents.sessions.errors import SessionLeaseLostError, SessionNotFoundError
@@ -607,7 +608,8 @@ class CanonicalAgentRun:
         )
         await self._prepare_terminal()
         code = "chat_deadline_exceeded" if isinstance(error, TimeoutError) else "agent_run_failed"
-        await self.coordinator.fail({"code": code, "type": type(error).__name__, "message": str(error)})
+        payload = error.to_payload() if isinstance(error, ProviderReadTimeout) else {"code": code, "type": type(error).__name__, "message": str(error)}
+        await self.coordinator.fail(payload)
         if self.coordinator.terminal_event is not None:
             self.event_sink.replay(self.coordinator.terminal_event.payload)
 

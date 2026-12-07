@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from dojoagents.agent.loop import AgentLoop
 from dojoagents.agent.events import AgentEventSink
 from dojoagents.agent.models import ChatRequest, LLMResult, ToolCall
-from dojoagents.agent.providers import StaticLLMProvider
+from dojoagents.agent.providers import ProviderReadTimeout, StaticLLMProvider
 from dojoagents.config.models import (
     AgentConfig,
     SessionRuntimeConfig,
@@ -479,6 +479,35 @@ async def test_model_exception_marks_canonical_run_failed(tmp_path):
     assert usage.records[0].status == "failed"
     assert usage.records[0].quality == "unavailable"
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_gemini_read_timeout_emits_one_typed_persisted_error(tmp_path, monkeypatch):
+    import httpx
+
+    from dojoagents.agent.gemini_provider import GeminiNativeProvider
+    from dojoagents.dashboard.sse import stream_persisted_run_events
+
+    def timeout(request):
+        raise httpx.ReadTimeout("read timed out", request=request)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: async_client(transport=httpx.MockTransport(timeout), **options))
+    service = await _service(tmp_path)
+    principal = SessionPrincipal("alice")
+    sink = AgentEventSink(run_id="gemini-timeout", session_id="s1")
+    loop = _loop(GeminiNativeProvider(api_key="test-key"), service)
+    try:
+        with pytest.raises(ProviderReadTimeout) as exc:
+            await loop.run(ChatRequest("hi", session_id="s1", principal=principal), event_sink=sink)
+        run = await service.get_run(principal, sink.run_id)
+        assert run.status == "failed"
+        assert run.error == exc.value.to_payload()
+        errors = [event async for event in stream_persisted_run_events(service, principal, sink.run_id) if event["type"] == "error"]
+        assert [event["code"] for event in errors] == [ProviderReadTimeout.code]
+        assert [event["code"] for event in sink.events if event["type"] == "error"] == [ProviderReadTimeout.code]
+    finally:
+        await service.shutdown()
 
 
 @pytest.mark.asyncio
