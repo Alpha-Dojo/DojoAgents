@@ -55,6 +55,7 @@ plugins:
             K 线快照查询职责: K-line Snapshot Query Ownership
             Session 设计与集成: Session Design and Integration
             外部 SessionStore / BlobStore 适配器: External SessionStore / BlobStore Adapters
+            Agent Harness 前沿研究（中文）: Agent Harness Survey (Chinese)
             异步运行时: Async Runtime
             配置: Configuration
             开发: Development
@@ -127,6 +128,7 @@ nav:
       - Plugin Manifest: reference/plugin-manifest.md
       - Gateway Adapters: reference/gateway-adapters.md
       - DojoSDK: reference/dojo-sdk.md
+      - Agent Harness 前沿研究（中文）: reference/agent-harness-landscape-2026-12-05.html
   - 开发:
       - development/index.md
       - 仓库地图: development/repository-map.md

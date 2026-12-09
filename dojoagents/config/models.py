@@ -60,6 +60,16 @@ class SandboxConfig:
 
 
 @dataclass(frozen=True)
+class WebSearchBackendConfig:
+    api_key: str | None = None
+    api_key_env: str | None = None
+    base_url: str | None = None
+    timeout_seconds: float = 20.0
+    engine_type: str | None = None
+    search_type: str | None = None
+
+
+@dataclass(frozen=True)
 class WebToolsConfig:
     search_backend: str = "ddgs"
     extract_backend: str = "fetch"
@@ -73,6 +83,7 @@ class WebToolsConfig:
     summary_threshold_chars: int = 6000
     max_summary_chars: int = 2500
     debug: bool = False
+    backends: dict[str, WebSearchBackendConfig] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

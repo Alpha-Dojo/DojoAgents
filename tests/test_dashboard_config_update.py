@@ -92,13 +92,18 @@ def test_put_config_saves_and_returns_updated(tmp_path):
 
 
 def test_put_config_validates_adapter_options_before_saving(tmp_path, monkeypatch):
-    runtime, cfg_file = _make_runtime_with_config(tmp_path, {"llm_provider": {
-        "default": "openai",
-        "providers": {
-            "openai": {"model": "test-openai"},
-            "gemini": {"model": "test-gemini", "base_url": "https://gateway.test/v1beta", "options": {"stream_format": "delta"}},
+    runtime, cfg_file = _make_runtime_with_config(
+        tmp_path,
+        {
+            "llm_provider": {
+                "default": "openai",
+                "providers": {
+                    "openai": {"model": "test-openai"},
+                    "gemini": {"model": "test-gemini", "base_url": "https://gateway.test/v1beta", "options": {"stream_format": "delta"}},
+                },
+            }
         },
-    }})
+    )
     original = cfg_file.read_bytes()
     client = TestClient(create_app(runtime))
 
@@ -663,3 +668,31 @@ def test_put_config_marks_logging_only_change_as_hot_reloadable(tmp_path):
 
     assert response.status_code == 200
     assert response.json()["requires_restart"] is False
+
+
+def test_web_backend_secrets_roundtrip_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPLX_TEST_KEY", "env-secret")
+    runtime, _ = _make_runtime_with_config(
+        tmp_path,
+        {
+            "tools": {
+                "web": {
+                    "backends": {
+                        "serper": {"api_key": "saved-secret"},
+                        "perplexity": {"api_key_env": "PPLX_TEST_KEY"},
+                    }
+                }
+            }
+        },
+    )
+    client = TestClient(create_app(runtime))
+    current = client.get("/api/config").json()["tools"]["web"]
+    assert current["backends"]["serper"]["api_key"] == "***"
+    response = client.put("/api/config", json={"tools": {"web": current}})
+    assert response.status_code == 200
+    assert runtime.config_store.raw()["tools"]["web"]["backends"]["serper"]["api_key"] == "saved-secret"
+    assert runtime.config_store.raw()["tools"]["web"]["backends"]["perplexity"].get("api_key") is None
+    response = client.put("/api/config", json={"tools": {"web": {"search_backend": "serper"}}})
+    assert response.json()["requires_restart"] is True
+    response = client.put("/api/config", json={"tools": {"web": {"backends": {"serper": {"api_key": None}}}}})
+    assert response.json()["tools"]["web"]["backends"]["serper"]["api_key_configured"] is False
