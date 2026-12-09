@@ -62,7 +62,7 @@ tools:
   web:
     search_backend: ddgs
     extract_backend: fetch
-    # Paid backends such as tavily / serply / exa / firecrawl need api_key or api_key_env
+    # Built-in tavily / serply search needs api_key or api_key_env; see below for new backends
     # api_key_env: TAVILY_API_KEY
     max_extract_urls: 5
     max_content_bytes: 2000000
@@ -195,3 +195,31 @@ Do not add a second YAML parser, environment expansion layer, config singleton, 
 - `dojoagents/dashboard/server.py`
 - `tests/test_config_multi_agent_plan.py`
 - `tests/test_core_contracts.py`
+
+
+## Multiple Web Search backends
+
+`web_search.backend` accepts one name or an array. Arrays search the same query concurrently with `max_concurrency=10`; `limit` applies per backend. Omit backend to use `search_backend`. New backends are `aliyun_iqs`, `perplexity`, and `serper`; legacy backends remain supported.
+
+```yaml
+tools:
+  web:
+    search_backend: aliyun_iqs
+    backends:
+      aliyun_iqs:
+        api_key_env: ALIYUN_IQS_API_KEY
+        engine_type: CNLiteBasic
+        timeout_seconds: 20
+      perplexity:
+        api_key_env: PERPLEXITY_API_KEY
+        search_type: fast
+      serper:
+        api_key_env: SERPER_API_KEY
+```
+
+Each provider uses independent credentials. Restart the runtime after configuration changes: descriptions and available backend enums are generated at construction. A legacy top-level key is used only for the default legacy configuration, never shared across providers. Extraction configuration is unchanged. Configure independent keys in YAML; the settings UI selects the default backend.
+
+Filters: `after_date/before_date` use YYYY-MM-DD; `include_domains/exclude_domains` accept bare domains. IQS CNAuto does not support domain filters. Perplexity-only `snapshot_as_of` requires a timezone and a cutoff within the past 365 days, mutually exclusive with publication filters. Serper-only `tbs` cannot combine with publication dates; custom intervals require account verification. Unsupported combinations fail before any HTTP requests.
+
+
+DojoSDK backend precedence: non-empty `DOJO_DATA_BACKEND` environment variable > YAML `dojosdk.offline.backend` > `auto`. Supported values are `auto`, `huggingface`, and `modelscope`. Overrides apply at runtime without rewriting YAML; restart the service after changes.

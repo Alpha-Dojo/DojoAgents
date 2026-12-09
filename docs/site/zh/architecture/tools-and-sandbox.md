@@ -48,3 +48,10 @@ Tools 是 Agent 执行外部动作的标准接口；Sandbox 负责在执行前�
 - [DojoSDK](../reference/dojo-sdk.md)
 - [任务与流水线](../user-guide/tasks-and-pipelines.md)
 - [添加工具](../development/adding-tools.md)
+
+
+## Web Search 聚合执行
+
+保持一个 `web_search` 工具。参数和描述通过现有 ToolRegistry、tools_list、Strands 桥统一公开，每家搜索使用独立凭据。多 backend 由 AnyIO 有限并发（上限 10）执行并稳定合并 URL，保留来源与日期；普通单路故障不会取消其他路，调用者取消则结束整组请求。
+
+返回保留 `success/query/web` 并新增 `status/backend_results`，区分真实零命中、部分失败和全部失败。HTTP 错误只公开故障码和状态码，Key 不写入日志。发布日期过滤不等于历史快照；Perplexity 历史搜索后再使用实时 `web_extract`，仍不构成端到端严格 PIT。动态页与 PDF 抽取不属于本次搜索扩展。

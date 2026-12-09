@@ -62,7 +62,7 @@ tools:
   web:
     search_backend: ddgs
     extract_backend: fetch
-    # tavily / serply / exa / firecrawl 等付费后端需要配置 api_key 或 api_key_env
+    # 内置付费搜索后端 tavily / serply 使用 api_key 或 api_key_env；新后端配置见下文
     # api_key_env: TAVILY_API_KEY
     max_extract_urls: 5
     max_content_bytes: 2000000
@@ -191,3 +191,31 @@ Header 值支持环境变量占位符。Dashboard/API 返回配置时会遮蔽�
 - `dojoagents/dashboard/server.py`
 - `tests/test_config_multi_agent_plan.py`
 - `tests/test_core_contracts.py`
+
+
+## Web Search 多引擎
+
+`web_search` 的 `backend` 支持单个名称或名称数组；数组对同一个 query 并发搜索，`max_concurrency=10`，`limit` 是每个 backend 的上限。省略 backend 使用 `search_backend`。支持 `aliyun_iqs`、`perplexity`、`serper`，并保留旧引擎。
+
+```yaml
+tools:
+  web:
+    search_backend: aliyun_iqs
+    backends:
+      aliyun_iqs:
+        api_key_env: ALIYUN_IQS_API_KEY
+        engine_type: CNLiteBasic
+        timeout_seconds: 20
+      perplexity:
+        api_key_env: PERPLEXITY_API_KEY
+        search_type: fast
+      serper:
+        api_key_env: SERPER_API_KEY
+```
+
+每家使用独立凭据。配置修改后需重启 runtime，工具说明和可用引擎枚举在构造时生成。已有顶层 Key 仅兼容原默认引擎，不会共享给其他引擎；`web_extract` 配置保持独立。设置页仅选择默认引擎，独立 Key 在 YAML 中配置。
+
+公共筛选参数包括 `after_date/before_date`（YYYY-MM-DD）、`include_domains/exclude_domains`（裸域名）。IQS CNAuto 不支持域名筛选。`snapshot_as_of` 仅限 Perplexity，必须带时区且在过去 365 天内，与日期过滤互斥；Serper 专用 `tbs` 与公共日期参数互斥，其自定义区间需账号实测确认。不可支持的参数组合在所有 HTTP 请求前失败。
+
+
+DojoSDK 数据源 backend 的优先级为：非空 `DOJO_DATA_BACKEND` 环境变量 > `dojosdk.offline.backend` YAML 配置 > `auto`。支持 `auto`、`huggingface`、`modelscope`；环境变量覆盖仅作用于运行时，不回写 YAML。修改后重启服务生效。

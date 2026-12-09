@@ -52,6 +52,7 @@ async def test_web_search_returns_metadata_only(monkeypatch):
             }
         ]
 
+    monkeypatch.setitem(web_searcher._SEARCH_BACKENDS, "mock-search", fake_search_backend)
     monkeypatch.setattr(web_searcher, "_search_backend_request", fake_search_backend)
 
     executor = _make_executor({"tools": {"web": {"search_backend": "mock-search"}}})
@@ -242,9 +243,7 @@ async def test_web_search_tavily_adapter_parses_results(monkeypatch):
             }
         }
     )
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 2})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 2}))
 
     assert result.ok is True
     assert result.metadata["backend"] == "tavily"
@@ -297,9 +296,7 @@ async def test_web_search_serply_adapter_parses_results(monkeypatch):
     monkeypatch.setattr(web_searcher, "_make_async_client", fake_client_factory)
 
     executor = _make_executor({"tools": {"web": {"search_backend": "serply", "api_key": "serply-test"}}})
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 1})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 1}))
 
     assert result.ok is True
     assert result.metadata["backend"] == "serply"
@@ -323,9 +320,7 @@ async def test_web_search_serply_caps_num_at_ten(monkeypatch):
     monkeypatch.setattr(web_searcher, "_make_async_client", fake_client_factory)
 
     executor = _make_executor({"tools": {"web": {"search_backend": "serply", "api_key": "serply-test"}}})
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 25})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_search", arguments={"query": "dojo", "limit": 25}))
 
     assert result.ok is True
     assert result.data["web"] == []
@@ -344,9 +339,7 @@ async def test_web_search_serply_rejected_key_returns_error(monkeypatch):
     monkeypatch.setattr(web_searcher, "_make_async_client", fake_client_factory)
 
     executor = _make_executor({"tools": {"web": {"search_backend": "serply", "api_key": "bad-key"}}})
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_search", arguments={"query": "dojo"})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_search", arguments={"query": "dojo"}))
 
     assert result.ok is False
     assert "401" in result.error
@@ -355,9 +348,7 @@ async def test_web_search_serply_rejected_key_returns_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_web_search_serply_without_api_key_returns_error():
     executor = _make_executor({"tools": {"web": {"search_backend": "serply"}}})
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_search", arguments={"query": "dojo"})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_search", arguments={"query": "dojo"}))
 
     assert result.ok is False
     assert "api key" in result.error.lower()
@@ -399,9 +390,7 @@ async def test_web_extract_tavily_adapter_parses_results(monkeypatch):
             }
         }
     )
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_extract", arguments={"url": "https://example.com/page"})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_extract", arguments={"url": "https://example.com/page"}))
 
     assert result.ok is True
     assert result.metadata["backend"] == "tavily"
@@ -552,9 +541,7 @@ async def test_web_extract_fetch_adapter_uses_configured_user_agent(monkeypatch)
             }
         }
     )
-    result = await executor.execute_one(
-        ToolCall(id="call-1", name="web_extract", arguments={"url": "https://example.com/page"})
-    )
+    result = await executor.execute_one(ToolCall(id="call-1", name="web_extract", arguments={"url": "https://example.com/page"}))
 
     assert result.ok is True
     assert result.data["results"][0]["title"] == "Configured"

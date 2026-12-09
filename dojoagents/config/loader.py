@@ -36,6 +36,7 @@ from dojoagents.config.models import (
     ToolsConfig,
     ExecuteCodeToolsConfig,
     WebToolsConfig,
+    WebSearchBackendConfig,
     DojoSDKConfig,
     DojoSDKOfflineConfig,
     ProfilerConfig,
@@ -194,6 +195,44 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
     )
 
 
+def resolve_data_backend(configured: str) -> str:
+    """Apply the SDK environment override consistently across client entry points."""
+    backend = (os.getenv("DOJO_DATA_BACKEND", "").strip() or str(configured)).strip().lower()
+    if backend not in {"auto", "huggingface", "modelscope"}:
+        raise ValueError("DOJO_DATA_BACKEND / dojosdk.offline.backend must be auto, huggingface, or modelscope")
+    return backend
+
+
+def _parse_web_backends(raw: Any) -> dict[str, WebSearchBackendConfig]:
+    if not isinstance(raw, dict):
+        raise ValueError("tools.web.backends must be a mapping")
+    result = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            raise ValueError("tools.web.backends requires named mappings")
+        _reject_unknown_keys(entry, {"api_key", "api_key_env", "base_url", "timeout_seconds", "engine_type", "search_type", "api_key_configured"}, f"tools.web.backends.{name}")
+        timeout = entry.get("timeout_seconds", 20)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("web backend timeout_seconds must be finite and positive")
+        engine, search = entry.get("engine_type"), entry.get("search_type")
+        if engine is not None and (name != "aliyun_iqs" or engine not in {"CNLiteBasic", "CNAuto", "Generic", "GenericAdvanced", "GlobalBasic", "GlobalAdvanced"}):
+            raise ValueError("Invalid web backend engine_type")
+        if search is not None and (name != "perplexity" or search not in {"fast", "web"}):
+            raise ValueError("Invalid web backend search_type")
+        for key in ("api_key", "api_key_env", "base_url"):
+            if entry.get(key) is not None and not isinstance(entry[key], str):
+                raise ValueError(f"web backend {key} must be a string")
+        result[name] = WebSearchBackendConfig(
+            api_key=_resolve_optional_api_key(entry),
+            api_key_env=entry.get("api_key_env"),
+            base_url=entry.get("base_url"),
+            timeout_seconds=float(timeout),
+            engine_type=engine,
+            search_type=search,
+        )
+    return result
+
+
 def _resolve_optional_api_key(raw: dict[str, Any]) -> str | None:
     api_key = raw.get("api_key")
     api_key_env = raw.get("api_key_env")
@@ -344,6 +383,7 @@ def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw:
             timeout_seconds=float(sandbox_raw.get("timeout_seconds", 120)),
         ),
         web=WebToolsConfig(
+            backends=_parse_web_backends(web_raw.get("backends", {})),
             search_backend=(web_raw.get("search_backend") if "search_backend" in web_raw else "ddgs"),
             extract_backend=(web_raw.get("extract_backend") if "extract_backend" in web_raw else "fetch"),
             user_agent=web_raw.get("user_agent"),
@@ -395,9 +435,7 @@ def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw:
         raise ValueError("dojosdk.offline.enabled must be a boolean")
     if type(local_files_only) is not bool:
         raise ValueError("dojosdk.offline.local_files_only must be a boolean")
-    offline_backend = str(offline_raw.get("backend", "auto")).strip().lower()
-    if offline_backend not in {"auto", "huggingface", "modelscope"}:
-        raise ValueError("dojosdk.offline.backend must be auto, huggingface, or modelscope")
+    offline_backend = resolve_data_backend(offline_raw.get("backend", "auto"))
     offline_cache_dir = offline_raw.get("cache_dir", "~/.cache/huggingface/hub")
     extensions_raw = raw.get("dojo_extensions", {})
     logging_raw = raw.get("logging", {})
@@ -693,6 +731,10 @@ class ConfigStore:
         data["sessions"]["blob_store"]["options"] = redact_options(data["sessions"]["blob_store"]["options"])
         web = data.get("tools", {}).get("web")
         if isinstance(web, dict):
+            for backend in web.get("backends", {}).values():
+                backend["api_key_configured"] = bool(backend.get("api_key"))
+                if backend.get("api_key") or backend.get("api_key_env"):
+                    backend["api_key"] = "***"
             web["api_key_configured"] = bool(web.get("api_key"))
             if web.get("api_key") or web.get("api_key_env"):
                 web["api_key"] = "***"

@@ -495,13 +495,27 @@ def create_app(  # noqa: C901
                 content={"error": "Request body must be a JSON object"},
             )
         # Deep-merge payload into existing raw config, then save
-        from dojoagents.config.loader import _deep_merge, _parse_llm_config
+        from dojoagents.config.loader import _deep_merge, _parse_llm_config, _to_config
 
         current_raw = store.raw()
+        web_patch = payload.get("tools", {}).get("web", {}) if isinstance(payload.get("tools"), dict) else {}
+        if isinstance(web_patch, dict):
+            current_web = current_raw.get("tools", {}).get("web", {})
+            patches = [(web_patch, current_web)]
+            backend_patches = web_patch.get("backends", {})
+            if isinstance(backend_patches, dict):
+                patches.extend((patch, current_web.get("backends", {}).get(name, {})) for name, patch in backend_patches.items() if isinstance(patch, dict))
+            for patch, original in patches:
+                patch.pop("api_key_configured", None)
+                if patch.get("api_key") == "***":
+                    patch.pop("api_key")
+                    if original.get("api_key"):
+                        patch["api_key"] = original["api_key"]
         _restore_redacted_provider_headers(payload, current_raw)
         merged = _deep_merge(current_raw, payload)
         _replace_provider_headers(merged, payload)
         restart_paths = (
+            ("tools", "web"),
             ("harness",),
             ("sessions", "store"),
             ("sessions", "blob_store"),
@@ -519,6 +533,10 @@ def create_app(  # noqa: C901
             return current
 
         requires_restart = any(_at_path(current_raw, path) != _at_path(merged, path) for path in restart_paths)
+        try:
+            _to_config(ConfigStore._resolve_raw(merged))
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
         _sync_agent_model_with_default_provider(merged)
         profiles = merged.get("profiles", {})
         for profile in [None, *(profiles if isinstance(profiles, dict) else ())]:

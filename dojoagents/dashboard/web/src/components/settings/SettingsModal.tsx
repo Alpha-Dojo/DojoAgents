@@ -8,7 +8,7 @@ import './SettingsModal.css';
 
 const LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
 const CUSTOM_MODEL_VALUE = '__custom_model__';
-const WEB_SEARCH_BACKENDS = ['', 'ddgs', 'tavily', 'exa', 'firecrawl', 'brave-free', 'parallel', 'serply'];
+const WEB_SEARCH_BACKENDS = ['aliyun_iqs', 'perplexity', 'serper', '', 'ddgs', 'tavily', 'exa', 'firecrawl', 'brave-free', 'parallel', 'serply'];
 const WEB_EXTRACT_BACKENDS = ['', 'firecrawl', 'tavily', 'exa', 'searxng', 'parallel'];
 
 interface ModelPreset {
@@ -963,6 +963,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               </Section>
 
               <Section title="Tools / Web">
+                <p>Web configuration changes require a runtime restart. Configure independent provider keys under tools.web.backends in agents.yaml.</p>
                 <Field label="Search Backend">
                   <DojoSelect
                     size="sm"
