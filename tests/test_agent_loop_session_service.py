@@ -251,9 +251,19 @@ async def test_gemini_gateway_uses_complete_tool_arguments_for_execution_and_rep
     from dojoagents.agent.provider_factory import build_llm_provider
     from dojoagents.config.loader import _to_config
 
-    cfg = _to_config({"llm_provider": {"providers": {"gemini": {
-        "base_url": "https://gateway.test/v1beta", "api_key": "test-key", "options": {"stream_format": stream_format},
-    }}}})
+    cfg = _to_config(
+        {
+            "llm_provider": {
+                "providers": {
+                    "gemini": {
+                        "base_url": "https://gateway.test/v1beta",
+                        "api_key": "test-key",
+                        "options": {"stream_format": stream_format},
+                    }
+                }
+            }
+        }
+    )
     provider = build_llm_provider("gemini", cfg.llm_provider.providers["gemini"])
     service = await _service(tmp_path)
     loop = _loop(provider, service)
@@ -284,9 +294,7 @@ async def test_gemini_gateway_uses_complete_tool_arguments_for_execution_and_rep
         else:
             assert len(requests) == 2
             assert body["contents"][-2]["parts"] == [{"functionCall": expected_call, "thoughtSignature": "tool-signature"}]
-            assert body["contents"][-1]["parts"] == [
-                {"functionResponse": {"id": "lookup-1", "name": "lookup", "response": {"content": "Found A"}}}
-            ]
+            assert body["contents"][-1]["parts"] == [{"functionResponse": {"id": "lookup-1", "name": "lookup", "response": {"content": "Found A"}}}]
             parts = [{"text": "Done."}]
         frames = [json.dumps({"candidates": [{"content": {"role": "model", "parts": [part]}}]}) for part in parts]
         frames.append('{"candidates":[{"finishReason":"STOP"}]}')
@@ -969,3 +977,39 @@ async def test_duplicate_background_error_is_unwrapped_but_distinct_errors_stay_
     with pytest.raises(ExceptionGroup) as caught_group:
         await loop.run(ChatRequest("hi", session_id="s1", principal=SessionPrincipal("alice")))
     assert len(caught_group.value.exceptions) == 2
+
+
+@pytest.mark.anyio
+async def test_local_model_policy_reaches_canonical_turn_and_context(tmp_path, monkeypatch):
+    from dojoagents.config.loader import _to_config
+
+    service = await _service(tmp_path)
+    principal = SessionPrincipal("alice")
+    loop = _loop(StaticLLMProvider([LLMResult("hello")]), service)
+    config = _to_config(
+        {
+            "llm_provider": {
+                "providers": {
+                    "example": {
+                        "model": "test-model",
+                        "context_window": 128000,
+                        "context_lookup_mode": "local",
+                        "input_modalities": ["text"],
+                    }
+                }
+            },
+            "agent": {"compression_threshold_ratio": 0.7, "session_max_tokens_cap": 64000},
+        }
+    )
+    loop.config = replace(loop.config, compression_threshold_ratio=config.agent.compression_threshold_ratio, session_max_tokens_cap=config.agent.session_max_tokens_cap)
+    loop.provider_config = config.llm_provider.providers["example"]
+    monkeypatch.setattr(loop.model_context_registry, "_retrieve_openrouter_info", lambda *args: pytest.fail("unexpected discovery"))
+    try:
+        await loop.run(ChatRequest("hi", session_id="local-policy", principal=principal))
+        turn = (await service.turns(principal, "local-policy", TurnQuery())).items[0]
+        state = turn.completion["session_tokens"]
+        assert (state["model_context_window"], state["session_max_tokens"], state["compression_threshold_ratio"]) == (128000, 64000, 0.7)
+        snapshot = (await service.context_usage(principal, "local-policy", ContextUsageQuery())).latest
+        assert (snapshot.model_context_window, snapshot.context_window_tokens, snapshot.compression_threshold_ratio) == (128000, 64000, 0.7)
+    finally:
+        await service.shutdown()

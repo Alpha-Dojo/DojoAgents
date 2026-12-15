@@ -234,7 +234,7 @@ async def test_model_context_registry_preserves_lookup_and_scopes_headers(tmp_pa
         ),
     )
 
-    request, = requests
+    (request,) = requests
     path = "/api/v1/models" if catalog_host == "openrouter.ai" else "/v1/models"
     assert str(request.url) == f"https://{catalog_host}{path}"
     assert request.headers.get("Authorization") == ("Bearer test-key" if same_origin else None)
@@ -315,3 +315,14 @@ async def test_model_context_registry_config_override_preserves_openrouter_modal
     assert info.supports_input_modality("Image")
     assert registry.cached_info("openai", "z-ai/glm-5.2") == info
     assert calls == [(None, "z-ai/glm-5.2")]
+
+
+@pytest.mark.anyio
+async def test_local_catalog_bypasses_discovery_and_cache(tmp_path, monkeypatch):
+    registry = ModelContextRegistry(tmp_path / "limits.json")
+    registry.note_context_window("model-router", "x", 8000)
+    monkeypatch.setattr(registry, "_retrieve_openrouter_info", lambda *args: pytest.fail("unexpected discovery"))
+    cfg = LLMProviderConfig(model="x", context_window=64000, context_lookup_mode="local", input_modalities=("text", "image"))
+    info = await registry.resolve_info("model-router", cfg)
+    assert info.context_window == 64000 and info.supports_input_modality("image")
+    assert registry.cached_info("model-router", "x").context_window == 8000

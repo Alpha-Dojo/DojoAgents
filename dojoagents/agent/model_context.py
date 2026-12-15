@@ -386,6 +386,10 @@ class ModelContextRegistry:
         provider_cfg: LLMProviderConfig,
     ) -> ModelContextInfo:
         model_id = provider_cfg.model
+        if provider_cfg.context_lookup_mode == "local":
+            if type(provider_cfg.context_window) is not int or provider_cfg.context_window <= 0:
+                raise ValueError("Local model metadata requires a positive context window")
+            return ModelContextInfo(context_window=provider_cfg.context_window, input_modalities=provider_cfg.input_modalities)
         openrouter_info = await self._retrieve_openrouter_info(provider_cfg, provider_name)
         if provider_cfg.context_window and provider_cfg.context_window > 0:
             override = int(provider_cfg.context_window)

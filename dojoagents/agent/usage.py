@@ -5,7 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
 from dojoagents.agent.compressor import _estimate_tokens_rough
@@ -211,6 +211,14 @@ class UsageCollector:
             invocation_category=scope.category,
             operation=scope.operation,
         )
+        state = getattr((metadata or {}).get("_dojo_token_ledger"), "state", None)
+        if state is not None:
+            snapshot = replace(
+                snapshot,
+                model_context_window=state.model_context_window,
+                compression_threshold_ratio=state.compression_threshold_ratio,
+                compression_count=state.compression_count,
+            )
         if snapshot.manifest_mismatch:
             LOGGER.warning(
                 "Context usage prompt manifest mismatch: " "run_id=%s turn_id=%s invocation_id=%s",

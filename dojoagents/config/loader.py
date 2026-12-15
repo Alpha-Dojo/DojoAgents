@@ -125,6 +125,12 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
     if not api_key and api_key_env:
         api_key = os.getenv(str(api_key_env))
     context_window = raw.get("context_window")
+    mode = raw.get("context_lookup_mode", "auto")
+    modalities = raw.get("input_modalities", ())
+    if mode not in ("auto", "local") or (mode == "local" and (type(context_window) is not int or context_window <= 0)):
+        raise ValueError("Invalid context lookup mode or missing positive local window")
+    if not isinstance(modalities, (list, tuple)) or not all(isinstance(item, str) for item in modalities):
+        raise ValueError("input_modalities must be a sequence of strings")
     connect_timeout = raw.get("connect_timeout")
     if connect_timeout is not None and (type(connect_timeout) not in (int, float) or not math.isfinite(connect_timeout) or connect_timeout <= 0):
         raise ValueError(f"llm_provider.providers.{name}.connect_timeout must be finite and positive")
@@ -188,6 +194,8 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
         api_key=api_key,
         model_keys=model_keys,
         extra_headers=extra_headers,
+        context_lookup_mode=mode,
+        input_modalities=tuple(modalities),
         context_window=int(context_window) if context_window is not None else None,
         connect_timeout=float(connect_timeout) if connect_timeout is not None else None,
         max_retries=max_retries,

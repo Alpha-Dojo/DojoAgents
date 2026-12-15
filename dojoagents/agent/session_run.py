@@ -556,6 +556,8 @@ class CanonicalAgentRun:
         await self.persist_transcript(transcript, response)
         await self._prepare_terminal()
         completion = {"stopped": response.metadata.get("stopped")}
+        if isinstance(response.metadata.get("session_tokens"), dict):
+            completion["session_tokens"] = dict(response.metadata["session_tokens"])
         if isinstance(response.metadata.get("cache"), dict):
             completion["cache"] = dict(response.metadata["cache"])
         turn = TurnRecord(
