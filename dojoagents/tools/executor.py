@@ -70,9 +70,7 @@ class ToolExecutor:
         if not tool_calls:
             return results
 
-        executed_results = await gather_ordered(
-            [lambda call=call: self.execute_one(call, session_id=session_id) for call in tool_calls]
-        )
+        executed_results = await gather_ordered([lambda call=call: self.execute_one(call, session_id=session_id) for call in tool_calls])
         for res in executed_results:
             results.append(res)
         return results
@@ -108,7 +106,7 @@ class ToolExecutor:
                 result = await self._coerce_result(call, raw, session_id=session_id, latency_ms=latency_ms)
                 _emit_tool_event(
                     call,
-                    ok=True,
+                    ok=result.ok,
                     latency_ms=latency_ms,
                     timing=timing,
                     handler_ms=handler_ms,
@@ -228,11 +226,7 @@ class ToolExecutor:
                 if not error:
                     error = content.strip() or f"Process exited with code {exit_code_int}"
 
-        persist_artifact = (
-            self.artifact_store is not None
-            and bool(session_id)
-            and len(original_content) >= ARTIFACT_PERSIST_THRESHOLD_CHARS
-        )
+        persist_artifact = self.artifact_store is not None and bool(session_id) and len(original_content) >= ARTIFACT_PERSIST_THRESHOLD_CHARS
         if persist_artifact:
             try:
                 artifact_data = normalized.get("data")

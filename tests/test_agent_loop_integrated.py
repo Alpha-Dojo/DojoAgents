@@ -19,6 +19,16 @@ from dojoagents.tools.sandbox import SandboxPolicy
 
 
 @pytest.fixture(autouse=True)
+def _isolated_model_context_cache(tmp_path, monkeypatch):
+    from dojoagents.agent.model_context import ModelContextRegistry
+
+    monkeypatch.setattr(
+        "dojoagents.agent.loop.ModelContextRegistry",
+        lambda **kwargs: ModelContextRegistry(tmp_path / "model_limits.json", **kwargs),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _reset_plugin_registry_state() -> None:
     reg = get_plugin_registry()
     reg._hooks.clear()
@@ -109,7 +119,7 @@ async def test_integrated_loop_guardrail_block_skips_tool_and_continues(block_af
     async def failing_tool(args):
         nonlocal tool_calls
         tool_calls += 1
-        return {"content": "Error: compilation failed"}
+        return {"ok": False, "error": "Error: compilation failed", "content": "Error: compilation failed"}
 
     registry = ToolRegistry()
     registry.register(
@@ -174,7 +184,7 @@ async def test_integrated_loop_guardrail_halt_ends_session() -> None:
     async def failing_tool(args):
         nonlocal tool_calls
         tool_calls += 1
-        return {"content": "Error: compilation failed"}
+        return {"ok": False, "error": "Error: compilation failed", "content": "Error: compilation failed"}
 
     registry = ToolRegistry()
     registry.register(
@@ -545,3 +555,38 @@ async def test_tool_exception_continues_through_real_compaction_without_replayin
     first_error = next(message for message in llm.calls[1]["messages"] if message.get("tool_call_id") == "call-0")
     assert "calculation input invalid" in first_error["content"]
     assert response.metadata.get("stopped") != "guardrail_halt"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("content", ['{"success":true,"results":[{"error":null}]}', "error_rate: 0", "Error handling documentation"])
+async def test_successful_tool_text_does_not_trigger_failure_guardrails(content):
+    from dojoagents.utils.event_bus import event_bus
+
+    failed_event = AsyncMock()
+    event_bus.subscribe("ToolExecutionFailed", failed_event)
+    registry = ToolRegistry()
+
+    async def read(_args):
+        return {"content": content}
+
+    registry.register(ToolSpec(name="read_data", description="Read data", parameters={"type": "object"}, handler=read))
+    provider = StaticLLMProvider(
+        [
+            *[LLMResult(content="", tool_calls=[ToolCall(id=f"read-{i}", name="read_data", arguments={"page": i})]) for i in range(8)],
+            LLMResult(content="Completed analysis"),
+        ]
+    )
+    loop = AgentLoop(
+        llm_provider=provider,
+        tool_executor=ToolExecutor(registry, SandboxPolicy()),
+        skill_manager=SkillManager([]),
+        memory_manager=MemoryManager(),
+        extension_registry=DojoExtensionRegistry(),
+        config=AgentConfig(model="test-model", enable_guardrails=True, enable_context_compression=False, max_iterations=12),
+    )
+    response = await loop.run(ChatRequest(user_id="local", session_id="successful-text", message="Analyze the data"))
+    assert response.content == "Completed analysis"
+    assert response.metadata.get("stopped") != "guardrail_halt"
+    assert loop.guardrails._same_tool_failure_counts == {}
+    assert len(provider.calls) == 9
+    failed_event.assert_not_awaited()

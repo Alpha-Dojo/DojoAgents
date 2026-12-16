@@ -36,6 +36,7 @@ from dojoagents.config.models import (
     ToolsConfig,
     ExecuteCodeToolsConfig,
     WebToolsConfig,
+    WebSearchBackendConfig,
     DojoSDKConfig,
     DojoSDKOfflineConfig,
     ProfilerConfig,
@@ -130,6 +131,9 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
     max_retries = raw.get("max_retries", 5)
     if type(max_retries) is not int or max_retries < 0:
         raise ValueError(f"llm_provider.providers.{name}.max_retries must be a nonnegative integer")
+    options = raw.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError(f"llm_provider.providers.{name}.options must be a mapping")
     raw_model = _as_non_empty_string(raw.get("model"))
     raw_models = raw.get("models", [])
     if raw_models is None:
@@ -187,7 +191,46 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
         context_window=int(context_window) if context_window is not None else None,
         connect_timeout=float(connect_timeout) if connect_timeout is not None else None,
         max_retries=max_retries,
+        options=dict(options),
     )
+
+
+def resolve_data_backend(configured: str) -> str:
+    """Apply the SDK environment override consistently across client entry points."""
+    backend = (os.getenv("DOJO_DATA_BACKEND", "").strip() or str(configured)).strip().lower()
+    if backend not in {"auto", "huggingface", "modelscope"}:
+        raise ValueError("DOJO_DATA_BACKEND / dojosdk.offline.backend must be auto, huggingface, or modelscope")
+    return backend
+
+
+def _parse_web_backends(raw: Any) -> dict[str, WebSearchBackendConfig]:
+    if not isinstance(raw, dict):
+        raise ValueError("tools.web.backends must be a mapping")
+    result = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            raise ValueError("tools.web.backends requires named mappings")
+        _reject_unknown_keys(entry, {"api_key", "api_key_env", "base_url", "timeout_seconds", "engine_type", "search_type", "api_key_configured"}, f"tools.web.backends.{name}")
+        timeout = entry.get("timeout_seconds", 20)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("web backend timeout_seconds must be finite and positive")
+        engine, search = entry.get("engine_type"), entry.get("search_type")
+        if engine is not None and (name != "aliyun_iqs" or engine not in {"CNLiteBasic", "CNAuto", "Generic", "GenericAdvanced", "GlobalBasic", "GlobalAdvanced"}):
+            raise ValueError("Invalid web backend engine_type")
+        if search is not None and (name != "perplexity" or search not in {"fast", "web"}):
+            raise ValueError("Invalid web backend search_type")
+        for key in ("api_key", "api_key_env", "base_url"):
+            if entry.get(key) is not None and not isinstance(entry[key], str):
+                raise ValueError(f"web backend {key} must be a string")
+        result[name] = WebSearchBackendConfig(
+            api_key=_resolve_optional_api_key(entry),
+            api_key_env=entry.get("api_key_env"),
+            base_url=entry.get("base_url"),
+            timeout_seconds=float(timeout),
+            engine_type=engine,
+            search_type=search,
+        )
+    return result
 
 
 def _resolve_optional_api_key(raw: dict[str, Any]) -> str | None:
@@ -281,12 +324,18 @@ def _store_provider_config(raw: dict[str, Any], *, section: str) -> StoreProvide
     return StoreProviderConfig(provider=provider, factory=factory, options=dict(options))
 
 
+def _parse_llm_config(raw: Any) -> LLMConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("llm_provider must be a mapping")
+    raw_providers = raw.get("providers", {})
+    if not isinstance(raw_providers, dict) or any(value is not None and not isinstance(value, dict) for value in raw_providers.values()):
+        raise ValueError("llm_provider.providers must map provider names to mappings")
+    providers = {name: _provider_config(name, value or {}) for name, value in raw_providers.items()}
+    return LLMConfig(default=raw.get("default"), providers=providers)
+
+
 def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw: dict[str, Any] | None = None) -> AgentsConfig:
-    providers = {name: _provider_config(name, value or {}) for name, value in raw.get("llm_provider", {}).get("providers", {}).items()}
-    llm = LLMConfig(
-        default=raw.get("llm_provider", {}).get("default"),
-        providers=providers,
-    )
+    llm = _parse_llm_config(raw.get("llm_provider", {}))
     _, default_provider = resolve_provider_config(llm)
     agent_raw = raw.get("agent", {})
     compression_ratio = agent_raw.get("compression_threshold_ratio", agent_raw.get("threshold_ratio", 0.8))
@@ -334,6 +383,7 @@ def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw:
             timeout_seconds=float(sandbox_raw.get("timeout_seconds", 120)),
         ),
         web=WebToolsConfig(
+            backends=_parse_web_backends(web_raw.get("backends", {})),
             search_backend=(web_raw.get("search_backend") if "search_backend" in web_raw else "ddgs"),
             extract_backend=(web_raw.get("extract_backend") if "extract_backend" in web_raw else "fetch"),
             user_agent=web_raw.get("user_agent"),
@@ -385,9 +435,7 @@ def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw:
         raise ValueError("dojosdk.offline.enabled must be a boolean")
     if type(local_files_only) is not bool:
         raise ValueError("dojosdk.offline.local_files_only must be a boolean")
-    offline_backend = str(offline_raw.get("backend", "auto")).strip().lower()
-    if offline_backend not in {"auto", "huggingface", "modelscope"}:
-        raise ValueError("dojosdk.offline.backend must be auto, huggingface, or modelscope")
+    offline_backend = resolve_data_backend(offline_raw.get("backend", "auto"))
     offline_cache_dir = offline_raw.get("cache_dir", "~/.cache/huggingface/hub")
     extensions_raw = raw.get("dojo_extensions", {})
     logging_raw = raw.get("logging", {})
@@ -621,21 +669,27 @@ class ConfigStore:
         except FileNotFoundError:
             return (0, 0)
 
-    def _load_raw(self) -> dict[str, Any]:
+    @staticmethod
+    def _resolve_raw(loaded: dict[str, Any], *, profile: str | None = None) -> dict[str, Any]:
         defaults = asdict(AgentsConfig())
         # Agent model defaults to the selected provider model unless explicitly
         # configured. Keeping it in the deep-merge defaults would mask provider
         # model changes from ~/.dojo/agents.yaml.
         defaults.get("agent", {}).pop("model", None)
-        if not self.path.exists():
-            return _expand_env(defaults)
-        loaded = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError(f"{self.path} must contain a YAML mapping")
-        return _expand_env(_deep_merge(defaults, loaded))
+        resolved = _deep_merge(defaults, loaded)
+        if profile is not None:
+            profiles = resolved.get("profiles", {})
+            override = profiles.get(profile, {}) if isinstance(profiles, dict) else {}
+            if isinstance(override, dict):
+                resolved = _deep_merge(resolved, override)
+            elif profile != "default":
+                raise ValueError(f"profile {profile!r} must be a mapping")
+            resolved.pop("profiles", None)
+        return _expand_env(resolved)
 
     def _load_and_validate(self) -> AgentsConfig:
-        return _to_config(self._load_raw(), base_dir=self.path.parent.resolve(), source_raw=self.raw())
+        raw = self.raw()
+        return _to_config(self._resolve_raw(raw), base_dir=self.path.parent.resolve(), source_raw=raw)
 
     def snapshot(self) -> AgentsConfig:
         fingerprint = self._stat_fingerprint()
@@ -645,7 +699,11 @@ class ConfigStore:
         return self._snapshot
 
     def redacted(self) -> dict[str, Any]:
-        data = asdict(self.snapshot())
+        return self._redact_snapshot(self.snapshot())
+
+    @staticmethod
+    def _redact_snapshot(snapshot: AgentsConfig) -> dict[str, Any]:
+        data = asdict(snapshot)
         for name, provider in data.get("llm_provider", {}).get("providers", {}).items():
             configured = bool(provider.get("api_key"))
             if not configured and name == "ollama":
@@ -657,6 +715,8 @@ class ConfigStore:
                 provider["model_keys"] = {key: "***" for key in provider["model_keys"]}
             if provider.get("extra_headers"):
                 provider["extra_headers"] = {key: "***" for key in provider["extra_headers"]}
+            # Only the adapter knows which of its options contain credentials.
+            provider.pop("options", None)
         sensitive_fragments = ("dsn", "password", "secret", "access_key", "api_key", "token", "credential", "endpoint")
 
         def redact_options(value: Any) -> Any:
@@ -671,6 +731,10 @@ class ConfigStore:
         data["sessions"]["blob_store"]["options"] = redact_options(data["sessions"]["blob_store"]["options"])
         web = data.get("tools", {}).get("web")
         if isinstance(web, dict):
+            for backend in web.get("backends", {}).values():
+                backend["api_key_configured"] = bool(backend.get("api_key"))
+                if backend.get("api_key") or backend.get("api_key_env"):
+                    backend["api_key"] = "***"
             web["api_key_configured"] = bool(web.get("api_key"))
             if web.get("api_key") or web.get("api_key_env"):
                 web["api_key"] = "***"

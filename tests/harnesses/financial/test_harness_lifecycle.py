@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import MappingProxyType
 
 import pytest
 
+from dojoagents.agent.providers import OpenAICompatibleProvider
 from dojoagents.agent.runtime import Runtime
 from dojoagents.config.models import (
     AgentsConfig,
     HarnessConfig,
+    LLMConfig,
+    LLMProviderConfig,
     SessionsConfig,
     StoreProviderConfig,
 )
@@ -60,6 +64,36 @@ def test_financial_harness_config_excludes_dashboard_app_lifecycle(tmp_path):
     assert not hasattr(runtime.harness.config, "data_root")
     assert not hasattr(runtime.harness.config, "refresh_enabled")
     assert runtime.capabilities.surfaces == ()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_keeps_resolved_options_in_all_runtime_paths(tmp_path):
+    from dojoagents.dashboard.server import _sync_runtime_agent_from_config
+
+    cfg = LLMProviderConfig(
+        model="test-model",
+        api_key="mock-key",
+        base_url="https://router.example.test/v1",
+        author="model-author",
+        extra_headers={"X-Test": "custom"},
+        max_retries=0,
+        connect_timeout=7,
+    )
+    store = _make_store(replace(_config(tmp_path), llm_provider=LLMConfig(default="model-router", providers={"model-router": cfg})))
+    legacy = Runtime.from_config_store(store)
+    runtime = await Runtime.create(store, service_bindings={FINANCIAL_SERVICE_ID: ExternalServiceBinding(FakeBackend())})
+    try:
+        initial = runtime.agent.llm_provider
+        assert _sync_runtime_agent_from_config(runtime, "model-router:test-model") == "test-model"
+        providers = (legacy.agent.llm_provider, initial, runtime.agent.llm_provider)
+        assert len({id(provider) for provider in providers}) == 3
+        for provider in providers:
+            assert isinstance(provider, OpenAICompatibleProvider)
+            assert (provider.name, provider.author) == ("model-router", cfg.author)
+            assert (provider.api_key, provider.base_url, provider.extra_headers) == (cfg.api_key, cfg.base_url, cfg.extra_headers)
+            assert (provider.max_retries, provider.connect_timeout) == (0, 7)
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

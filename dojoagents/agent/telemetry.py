@@ -75,6 +75,7 @@ class LLMCallEvent:
     usage: Mapping[str, int] | None = None
     status: str = "succeeded"
     error_code: str | None = None
+    invocation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class LLMRequestEvent:
     attempt: int
     outcome: str = ""
     elapsed_ms: float = 0
+    invocation_id: str = ""
 
 
 @dataclass(frozen=True)

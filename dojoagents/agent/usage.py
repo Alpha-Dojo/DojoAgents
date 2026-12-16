@@ -18,6 +18,7 @@ from dojoagents.agent.context_usage import (
 )
 from dojoagents.logging import LOGGER
 from dojoagents.sessions.models import (
+    ModelRequestDetails,
     ContextUsageSnapshot,
     UsageRecord,
     utc_now,
@@ -32,13 +33,16 @@ class UsageScope:
     parent_run_id: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class PendingInvocation:
     index: int
     invocation_id: str
     context_snapshot: ContextUsageSnapshot
     event_sink: Any = None
+    model_request: ModelRequestDetails | None = None
 
+
+active_invocation: ContextVar[PendingInvocation | None] = ContextVar("dojo_active_invocation", default=None)
 
 _active_collector: ContextVar["UsageCollector | None"] = ContextVar(
     "dojo_active_usage_collector",
@@ -266,6 +270,7 @@ class UsageCollector:
             schema_version=2,
             turn_id=self.turn_id,
             invocation_id=pending.invocation_id,
+            model_request=pending.model_request,
             invocation_index=index,
             category=scope.category,
             operation=scope.operation,
@@ -397,6 +402,7 @@ class MeteredLLMProvider:
             if collector is not None
             else None
         )
+        token = active_invocation.set(pending)
         try:
             result = await self._provider.chat(
                 messages,
@@ -430,6 +436,7 @@ class MeteredLLMProvider:
                 emit(
                     LLMCallEvent(
                         run_id=collector.run_id,
+                        invocation_id=pending.invocation_id if pending else "",
                         model=model,
                         provider=provider_name,
                         started_at=started_at.timestamp(),
@@ -439,6 +446,8 @@ class MeteredLLMProvider:
                     )
                 )
             raise
+        finally:
+            active_invocation.reset(token)
         if collector is not None:
             await collector.record(
                 provider=provider_name,

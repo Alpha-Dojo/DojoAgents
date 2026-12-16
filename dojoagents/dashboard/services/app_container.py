@@ -20,9 +20,9 @@ from dojoagents.dashboard.services.constituent_kline_refresh_state import (
 from dojoagents.dashboard.services.financial_registry import FinancialDomainRegistry
 from dojoagents.dashboard.services.market_refresh_jobs import start_refresh_loop
 from dojoagents.config.models import AgentsConfig, DEFAULT_DOJOSDK_STARTUP_PATHS
+from dojoagents.config.loader import resolve_data_backend
 from dojoagents.logging import LOGGER
 from dojoagents.utils.async_runtime import SyncWorkload, run_sync_bounded
-
 
 HOT_SNAPSHOT_PATHS = (
     "/api/qdata/v1/stocks/current_quote",
@@ -78,7 +78,7 @@ class DashboardAppServicesConfig:
             timeout=sdk.timeout,
             max_retries=sdk.max_retries,
             offline_cache_dir=offline.cache_path.resolve(),
-            data_backend=offline.backend,
+            data_backend=resolve_data_backend(offline.backend),
             local_files_only=offline.local_files_only,
             startup_paths=offline.startup_paths,
             startup_repos=offline.startup_repos,
@@ -184,38 +184,39 @@ class DashboardAppServices:
             self.config.refresh_enabled,
         )
         try:
-            self.client = self._client_factory(**dojo_client_kwargs(
-                api_key=self.config.api_key,
-                base_url=self.config.base_url,
-                timeout=self.config.timeout,
-                max_retries=self.config.max_retries,
-                offline_enabled=self.config.offline_mode,
-                cache_dir=self.config.offline_cache_dir,
-                backend=self.config.data_backend,
-                local_files_only=self.config.local_files_only,
-            ))
-            # Snapshot mode is intentionally limited to historical/bulk data.
-            # When credentials are available, keep a separate online client for
-            # current quotes, market dynamics, news, and events.
-            if self.config.offline_mode and self.config.api_key:
-                self.live_client = self._client_factory(**dojo_client_kwargs(
+            self.client = self._client_factory(
+                **dojo_client_kwargs(
                     api_key=self.config.api_key,
                     base_url=self.config.base_url,
                     timeout=self.config.timeout,
                     max_retries=self.config.max_retries,
-                    offline_enabled=False,
+                    offline_enabled=self.config.offline_mode,
                     cache_dir=self.config.offline_cache_dir,
                     backend=self.config.data_backend,
-                    local_files_only=False,
-                    online=True,
-                ))
+                    local_files_only=self.config.local_files_only,
+                )
+            )
+            # Snapshot mode is intentionally limited to historical/bulk data.
+            # When credentials are available, keep a separate online client for
+            # current quotes, market dynamics, news, and events.
+            if self.config.offline_mode and self.config.api_key:
+                self.live_client = self._client_factory(
+                    **dojo_client_kwargs(
+                        api_key=self.config.api_key,
+                        base_url=self.config.base_url,
+                        timeout=self.config.timeout,
+                        max_retries=self.config.max_retries,
+                        offline_enabled=False,
+                        cache_dir=self.config.offline_cache_dir,
+                        backend=self.config.data_backend,
+                        local_files_only=False,
+                        online=True,
+                    )
+                )
             elif not self.config.offline_mode:
                 self.live_client = self.client
             elif self.config.offline_mode:
-                LOGGER.info(
-                    "Using the local DojoSDK snapshot feed for quotes, market dynamics, news, and events; "
-                    "a Dojo HTTP API key is not required"
-                )
+                LOGGER.info("Using the local DojoSDK snapshot feed for quotes, market dynamics, news, and events; " "a Dojo HTTP API key is not required")
             self.registry = self._registry_factory()
 
             startup_sync_result: Any | None = None
@@ -252,8 +253,7 @@ class DashboardAppServices:
                     failures = tuple(getattr(startup_sync_result, "failures", ()) or ())
                     if failures:
                         LOGGER.warning(
-                            "Startup snapshot revision check had %d failed repositories; "
-                            "committed local snapshots remain available",
+                            "Startup snapshot revision check had %d failed repositories; " "committed local snapshots remain available",
                             len(failures),
                         )
             init_kwargs = {
