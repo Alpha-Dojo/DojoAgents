@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 
 
 @dataclass(frozen=True)
@@ -16,7 +17,7 @@ class TokenCompressionPolicy:
     ) -> bool:
         if not enabled or session_max_tokens <= 0:
             return False
-        return last_prompt_tokens >= int(session_max_tokens * self.threshold_ratio)
+        return last_prompt_tokens >= int(session_max_tokens * Decimal(str(self.threshold_ratio)))
 
     def utilization_ratio(self, last_prompt_tokens: int, session_max_tokens: int) -> float:
         if session_max_tokens <= 0:

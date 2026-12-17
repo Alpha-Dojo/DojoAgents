@@ -108,6 +108,7 @@ async def test_token_tracking_metadata(tmp_path):
 async def test_memory_consolidation_trigger(tmp_path):
     config = AgentConfig(model="gpt-4.1", compression_threshold_ratio=0.8, enable_context_compression=True)
     loop, mock_result = _make_loop(config, sessions_root=tmp_path)
+    loop.provider_config = LLMProviderConfig(model=config.model, context_window=100, context_lookup_mode="local")
     loop.compressor.protect_first_n = 0
     loop.compressor.protect_last_n = 0
 

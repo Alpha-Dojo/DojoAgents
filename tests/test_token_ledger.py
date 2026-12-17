@@ -50,3 +50,13 @@ def test_session_token_ledger_update_context_window(tmp_path):
     state.update_context_window(1048565)
     assert state.model_context_window == 1048565
     assert state.session_max_tokens == 1048565
+
+
+def test_existing_ledger_switches_model_and_preserves_totals(tmp_path):
+    ledger = SessionTokenLedger(tmp_path)
+    state = ledger.load_or_create("s", provider="p", model_id="a", model_context_window=128000, session_max_tokens=128000, compression_threshold_ratio=0.8)
+    state.record_loop({"prompt_tokens": 50000})
+    ledger.save()
+    new = ledger.load_or_create("s", provider="p", model_id="b", model_context_window=64000, session_max_tokens=32000, compression_threshold_ratio=0.7)
+    assert (new.model_id, new.model_context_window, new.session_max_tokens, new.compression_threshold_ratio) == ("b", 64000, 32000, 0.7)
+    assert new.cumulative_prompt_tokens == 50000 and new.last_prompt_tokens == 0

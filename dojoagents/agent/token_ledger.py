@@ -108,6 +108,13 @@ class SessionTokenLedger:
         self._session_id = session_id
         existing = self.load_existing(session_id)
         if existing is not None:
+            if (existing.provider, existing.model_id) != (provider, model_id):
+                existing.last_prompt_tokens = existing.last_completion_tokens = existing.last_total_tokens = 0
+            existing.provider = provider
+            existing.model_id = model_id
+            existing.model_context_window = model_context_window
+            existing.session_max_tokens = session_max_tokens
+            existing.compression_threshold_ratio = compression_threshold_ratio
             self.state = existing
             return self.state
         self.state = SessionTokenState(

@@ -1376,6 +1376,9 @@ class AgentLoop:
         invocation_state["_dojo_context_window"] = session_max_tokens
 
         model = DojoStrandsModelBridge(self.usage_llm_provider, model_id)
+        invocation_state["_dojo_local_context"] = provider_cfg.context_lookup_mode == "local"
+        invocation_state["_dojo_context_cap"] = cap
+        invocation_state["_dojo_context_bridge"] = model
         model.update_config(context_window_limit=session_max_tokens)
 
         # 3. Convert history
@@ -1495,7 +1498,7 @@ class AgentLoop:
             compressed_history = await self.compressor.compress(
                 history_msgs,
                 self.usage_llm_provider,
-                self.config.model,
+                model_id,
                 memory_manager=self.memory_manager,
                 session_id=request.session_id,
             )
@@ -1582,7 +1585,7 @@ class AgentLoop:
             compressor=self.compressor,
             policy=compression_policy,
             llm_provider=self.usage_llm_provider,
-            model=self.config.model,
+            model=model_id,
             memory_manager=self.memory_manager,
             enabled=compression_enabled,
             model_context_registry=self.model_context_registry,

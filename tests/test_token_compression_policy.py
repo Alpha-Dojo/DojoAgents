@@ -8,3 +8,10 @@ def test_compression_policy_threshold_boundaries():
     assert policy.should_compress(8000, 10000, enabled=True) is True
     assert policy.should_compress(7999, 10000, enabled=True) is False
     assert policy.should_compress(8000, 10000, enabled=False) is False
+
+
+def test_custom_percentage_has_no_float_rounding_drift():
+    for ratio, limit, threshold in [(0.7, 64000, 44800), (0.29, 100, 29)]:
+        policy = TokenCompressionPolicy(ratio)
+        assert not policy.should_compress(threshold - 1, limit, enabled=True)
+        assert policy.should_compress(threshold, limit, enabled=True)
