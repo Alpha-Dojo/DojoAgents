@@ -115,6 +115,51 @@ _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN_SEC = 60.0
 
 
+
+_REMOTE_TRANSPORTS = frozenset({"sse", "streamable-http", "streamable_http", "http"})
+_STREAMABLE_HTTP_TRANSPORTS = frozenset({"streamable-http", "streamable_http", "http"})
+
+
+def _resolve_remote_transport(server_name: str, config: dict[str, Any]) -> str:
+    """Resolve and validate the remote MCP transport ('sse' default, or 'streamable-http')."""
+    raw = (config.get("transport") or "").strip().lower()
+    if not raw or raw == "sse":
+        return "sse"
+    if raw in _STREAMABLE_HTTP_TRANSPORTS:
+        return "streamable-http"
+    raise ValueError(
+        f"Unsupported MCP transport {config.get('transport')!r} for server '{server_name}'. "
+        "Expected 'sse' or 'streamable-http'."
+    )
+
+
+def _build_remote_transport_callable(server_name: str, config: dict[str, Any]):
+    """Build the transport factory callable for a remote (SSE or Streamable HTTP) MCP server."""
+    url = config.get("url")
+    transport = _resolve_remote_transport(server_name, config)
+    headers = config.get("headers", {})
+
+    oauth_auth = None
+    if config.get("auth") == "oauth" or "oauth" in config:
+        from dojoagents.tools.mcp_oauth import build_oauth_auth
+
+        oauth_auth = build_oauth_auth(server_name, url, config.get("oauth"))
+
+    kwargs: dict[str, Any] = {
+        "url": url,
+        "headers": headers or None,
+        "sse_read_timeout": 300.0,
+    }
+    if oauth_auth is not None:
+        kwargs["auth"] = oauth_auth
+
+    if transport == "streamable-http":
+        from mcp.client import streamable_http as mcp_streamable_http
+
+        return lambda: mcp_streamable_http.streamablehttp_client(**kwargs)
+    return lambda: mcp_sse.sse_client(**kwargs)
+
+
 class MCPStartupError(RuntimeError):
     """An MCP server could not become ready inside its bounded startup window."""
 
@@ -317,24 +362,9 @@ class MCPServerTask:
             url = self.config.get("url")
             sampling_handler = SamplingHandler(self.name, self.config)
 
-            if url or self.config.get("transport") == "sse":
-                headers = self.config.get("headers", {})
-
-                oauth_auth = None
-                if self.config.get("auth") == "oauth" or "oauth" in self.config:
-                    from dojoagents.tools.mcp_oauth import build_oauth_auth
-
-                    oauth_auth = build_oauth_auth(self.name, url, self.config.get("oauth"))
-
-                sse_kwargs = {
-                    "url": url,
-                    "headers": headers or None,
-                    "sse_read_timeout": 300.0,
-                }
-                if oauth_auth is not None:
-                    sse_kwargs["auth"] = oauth_auth
-
-                transport_callable = lambda: mcp_sse.sse_client(**sse_kwargs)  # noqa
+            transport_raw = (self.config.get("transport") or "").strip().lower()
+            if url or transport_raw in _REMOTE_TRANSPORTS:
+                transport_callable = _build_remote_transport_callable(self.name, self.config)
             else:
                 command = self.config.get("command")
                 args = self.config.get("args", [])
@@ -358,25 +388,12 @@ class MCPServerTask:
         url = self.config.get("url")
         sampling_handler = SamplingHandler(self.name, self.config)
 
-        if url or self.config.get("transport") == "sse":
-            headers = self.config.get("headers", {})
-
-            oauth_auth = None
-            if self.config.get("auth") == "oauth" or "oauth" in self.config:
-                from dojoagents.tools.mcp_oauth import build_oauth_auth
-
-                oauth_auth = build_oauth_auth(self.name, url, self.config.get("oauth"))
-
-            sse_kwargs = {
-                "url": url,
-                "headers": headers or None,
-                "sse_read_timeout": 300.0,
-            }
-            if oauth_auth is not None:
-                sse_kwargs["auth"] = oauth_auth
-
-            self.client_ctx = mcp_sse.sse_client(**sse_kwargs)
-            read_stream, write_stream = await self.client_ctx.__aenter__()
+        transport_raw = (self.config.get("transport") or "").strip().lower()
+        if url or transport_raw in _REMOTE_TRANSPORTS:
+            transport_callable = _build_remote_transport_callable(self.name, self.config)
+            self.client_ctx = transport_callable()
+            streams = await self.client_ctx.__aenter__()
+            read_stream, write_stream = streams[0], streams[1]
 
             self.session = ClientSession(
                 read_stream,
