@@ -31,6 +31,8 @@ def _block_char_count(part: Any) -> int:
         for block in tr.get("content", []):
             if isinstance(block, dict) and "text" in block:
                 texts.append(str(block["text"]))
+            elif isinstance(block, dict) and "json" in block:
+                texts.append(json.dumps(block["json"], ensure_ascii=False))
         return len("\n".join(texts))
     if "reasoningContent" in part:
         rc = part["reasoningContent"]
@@ -87,6 +89,8 @@ def flatten_messages_for_compress(messages: list[dict[str, Any]]) -> list[dict[s
                     for block in tr.get("content", []):
                         if isinstance(block, dict) and "text" in block:
                             result_text += str(block["text"])
+                        elif isinstance(block, dict) and "json" in block:
+                            result_text += json.dumps(block["json"], ensure_ascii=False)
                     flat.append(
                         {
                             "role": "tool",
