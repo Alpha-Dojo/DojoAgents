@@ -631,6 +631,7 @@ async def _api_search(request: SearchRequest, cfg: WebToolsConfig) -> list[dict[
         }
         field = "pageItems"
     elif name == "perplexity":
+        headers["X-Pplx-Integration"] = "dojoagents"
         body = {"query": request.query, "max_results": limit, "search_type": provider.search_type or "fast", "max_tokens_per_page": 512}
         for source, target in [("after_date", "search_after_date_filter"), ("before_date", "search_before_date_filter")]:
             if value := getattr(request, source):
