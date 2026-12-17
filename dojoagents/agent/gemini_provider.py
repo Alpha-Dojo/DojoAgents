@@ -2,18 +2,35 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing, suppress
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
+import anyio
 import httpx
 
 from dojoagents.agent.multimodal import openai_content_to_gemini_parts
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.events import emit_stream_delta
+from dojoagents.agent.telemetry import LLMCallEvent, emit
 from dojoagents.agent.provider_state import ProviderConversationState
+from dojoagents.agent.providers import ProviderReadTimeout, is_event_stream, log_model_request, model_request_log
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
 from dojoagents.logging import LOGGER
 
-_DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_API_HOST = "generativelanguage.googleapis.com"
+_VERTEX_AI_API_HOST = "aiplatform.googleapis.com"
+_DEFAULT_GEMINI_BASE_URL = f"https://{_GEMINI_API_HOST}/v1beta"
+_STREAM_ERROR_MAX_BYTES = 16 * 1024
+_STREAM_ERROR_TIMEOUT = 1.0
+
+
+class GeminiHTTPError(RuntimeError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Gemini API request failed (HTTP {status_code})")
+        self.status_code = status_code
 
 
 def _normalize_base_url(base_url: str | None) -> str:
@@ -42,6 +59,14 @@ def _json_payload(value: Any) -> dict[str, Any]:
             return {}
         return dict(parsed) if isinstance(parsed, dict) else {}
     return {}
+
+
+def _replay_part(part: dict[str, Any]) -> dict[str, Any]:
+    call = part.get("functionCall")
+    if isinstance(call, dict) and isinstance(call.get("args"), str):
+        # Older histories can contain the original gateway string.
+        return {**part, "functionCall": {**call, "args": _json_payload(call["args"])}}
+    return dict(part)
 
 
 def _tool_response_payload(message: dict[str, Any]) -> dict[str, Any]:
@@ -111,23 +136,13 @@ def _assistant_parts_from_message(
         if all(candidate == first for candidate in native_contents[1:]):
             stored_parts = first.get("parts")
             if isinstance(stored_parts, list):
-                return [dict(part) for part in stored_parts if isinstance(part, dict)]
+                return [_replay_part(part) for part in stored_parts if isinstance(part, dict)]
 
     for tool_call in tool_calls:
         function = tool_call.get("function") or {}
-        arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            try:
-                args = json.loads(arguments)
-            except json.JSONDecodeError:
-                args = {}
-        elif isinstance(arguments, dict):
-            args = dict(arguments)
-        else:
-            args = {}
         function_call = {
             "name": function.get("name") or "tool",
-            "args": args,
+            "args": _json_payload(function.get("arguments")),
         }
         metadata = dict(tool_call.get("metadata") or {})
         raw_function_call = metadata.get("raw_function_call")
@@ -137,7 +152,7 @@ def _assistant_parts_from_message(
             function_call["thoughtSignature"] = metadata["thought_signature"]
         elif metadata.get("thoughtSignature"):
             function_call["thoughtSignature"] = metadata["thoughtSignature"]
-        parts.append({"functionCall": function_call})
+        parts.append(_replay_part({"functionCall": function_call}))
     return parts
 
 
@@ -152,6 +167,7 @@ def _messages_to_gemini_request(
 ) -> dict[str, Any]:
     system_blocks: list[str] = []
     contents: list[dict[str, Any]] = []
+    native_call_ids: set[str] = set()
 
     for message in messages:
         role = str(message.get("role") or "")
@@ -177,24 +193,19 @@ def _messages_to_gemini_request(
             )
             if parts:
                 contents.append({"role": "model", "parts": parts})
+                native_call_ids = {call["id"] for part in parts if isinstance(call := part.get("functionCall"), dict) and call.get("id")}
             continue
 
         if role == "tool":
             tool_name = str(message.get("name") or "tool")
-            payload = _tool_response_payload(message)
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": {
-                                "name": tool_name,
-                                "response": payload,
-                            }
-                        }
-                    ],
-                }
-            )
+            response = {"name": tool_name, "response": _tool_response_payload(message)}
+            if message.get("tool_call_id") in native_call_ids:
+                response["id"] = message["tool_call_id"]
+            part = {"functionResponse": response}
+            if contents and "functionResponse" in contents[-1]["parts"][-1]:
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
 
     body: dict[str, Any] = {"contents": contents}
     if system_blocks:
@@ -240,49 +251,71 @@ def _iter_candidate_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return [dict(part) for part in parts if isinstance(part, dict)] if isinstance(parts, list) else []
 
 
-def _merge_text_value(existing: Any, new_value: Any) -> str | None:
+def _merge_text_value(existing: Any, new_value: Any, *, allow_snapshots: bool) -> str | None:
     if not isinstance(new_value, str):
         return existing if isinstance(existing, str) else None
     if not isinstance(existing, str) or not existing:
         return new_value
-    if new_value.startswith(existing):
-        return new_value
-    if existing.startswith(new_value):
-        return existing
+    if allow_snapshots:
+        if new_value.startswith(existing):
+            return new_value
+        if existing.startswith(new_value):
+            return existing
     return existing + new_value
 
 
-def _merge_args_value(existing: Any, new_value: Any) -> Any:
+def _merge_args_value(existing: Any, new_value: Any, *, allow_snapshots: bool, named_call: bool) -> Any:
     if isinstance(existing, dict) and isinstance(new_value, dict):
+        if allow_snapshots:
+            return new_value
         merged = dict(existing)
         merged.update(new_value)
         return merged
     if isinstance(new_value, str):
-        if isinstance(existing, str):
-            if new_value.startswith(existing):
-                return new_value
-            if existing.startswith(new_value):
-                return existing
-            return existing + new_value
-        return new_value
-    if new_value is not None:
-        return new_value
-    return existing
+        if allow_snapshots and isinstance(existing, str) and new_value.lstrip().startswith("{"):
+            with suppress(json.JSONDecodeError):
+                if isinstance(json.loads(existing), dict) and isinstance(json.loads(new_value), dict):
+                    return new_value
+        # An args-only frame continues the open JSON, even if its nested value
+        # parses on its own or shares a prefix with its parent.
+        return _merge_text_value(existing, new_value, allow_snapshots=allow_snapshots and named_call)
+    return new_value
 
 
-def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, Any]) -> dict[str, Any]:
-    if aggregate is None:
-        return _as_dict(payload)
+def _thought_signature(part: dict[str, Any]) -> Any:
+    return part.get("thoughtSignature") or part.get("thought_signature")
 
-    merged = _as_dict(aggregate)
-    payload_dict = _as_dict(payload)
 
-    payload_candidates = payload_dict.get("candidates")
+def _present_fields(message: dict[str, Any]) -> dict[str, Any]:
+    # ProtoJSON null leaves a message field unset. The contents of args are ordinary JSON.
+    return {key: value for key, value in message.items() if value is not None}
+
+
+def _stream_part(part: Any) -> dict[str, Any]:
+    if not isinstance(part, dict):
+        return {}
+    fields = _present_fields(part)
+    function_call = fields.get("functionCall")
+    if isinstance(function_call, dict):
+        call_fields = _present_fields(function_call)
+        if call_fields:
+            fields["functionCall"] = call_fields
+        else:
+            fields.pop("functionCall")
+    return fields
+
+
+def _merge_stream_payload(
+    aggregate: dict[str, Any], payload: dict[str, Any], active_parts: dict[tuple[int, int], dict[str, Any]], *, allow_snapshots: bool
+) -> list[tuple[bool, str]]:
+    """Merge native parts and return (is_thought, new_text) in delivery order."""
+    deltas: list[tuple[bool, str]] = []
+    payload_candidates = payload.get("candidates")
     if isinstance(payload_candidates, list) and payload_candidates:
-        merged_candidates = merged.setdefault("candidates", [])
+        merged_candidates = aggregate.setdefault("candidates", [])
         if not isinstance(merged_candidates, list):
             merged_candidates = []
-            merged["candidates"] = merged_candidates
+            aggregate["candidates"] = merged_candidates
         for idx, candidate in enumerate(payload_candidates):
             if not isinstance(candidate, dict):
                 continue
@@ -292,7 +325,7 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
             if not isinstance(target_candidate, dict):
                 target_candidate = {}
                 merged_candidates[idx] = target_candidate
-            for key, value in candidate.items():
+            for key, value in _present_fields(candidate).items():
                 if key != "content":
                     target_candidate[key] = value
                     continue
@@ -303,7 +336,7 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
                 if not isinstance(target_content, dict):
                     target_content = {}
                     target_candidate["content"] = target_content
-                for content_key, content_value in value.items():
+                for content_key, content_value in _present_fields(value).items():
                     if content_key != "parts":
                         target_content[content_key] = content_value
                         continue
@@ -314,20 +347,72 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
                     if not isinstance(target_parts, list):
                         target_parts = []
                         target_content["parts"] = target_parts
-                    for part_idx, part in enumerate(content_value):
-                        if not isinstance(part, dict):
+                    incoming_parts = [_stream_part(part) for part in content_value]
+                    snapshot_parts = None
+                    if allow_snapshots and any("functionCall" in part for part in incoming_parts):
+                        # Tool-only snapshots omit earlier text and reasoning parts.
+                        snapshot_parts = (
+                            [part for part in target_parts if "functionCall" in part]
+                            if all("functionCall" in part for part in incoming_parts)
+                            else list(target_parts)
+                        )
+                    for part_idx, part in enumerate(incoming_parts):
+                        if not part:
                             continue
-                        while len(target_parts) <= part_idx:
-                            target_parts.append({})
-                        target_part = target_parts[part_idx]
-                        if not isinstance(target_part, dict):
+                        slot = (idx, part_idx)
+                        target_part = active_parts.get(slot)
+                        if snapshot_parts is not None:
+                            target_part = snapshot_parts[part_idx] if part_idx < len(snapshot_parts) else None
+                        incoming_call = part.get("functionCall")
+                        if isinstance(incoming_call, dict):
+                            # Chunk-local part positions can be reused for successive parallel calls.
+                            call_id = incoming_call.get("id")
+                            if call_id:
+                                previous_call = (target_part or {}).get("functionCall")
+                                identified_part = next(
+                                    (p for p in target_parts if isinstance(fc := p.get("functionCall"), dict) and fc.get("id") == call_id),
+                                    None,
+                                )
+                                if identified_part is not None:
+                                    target_part = identified_part
+                                elif not allow_snapshots or not isinstance(previous_call, dict) or previous_call.get("id"):
+                                    target_part = None
+                            elif not allow_snapshots and incoming_call.get("name") and target_part is not None and "functionCall" in target_part:
+                                target_part = None
+                        text = part.get("text")
+                        is_thought = bool(part.get("thought"))
+                        previous_text = target_part.get("text") if target_part is not None else None
+                        if not allow_snapshots and not isinstance(incoming_call, dict) and _thought_signature(part):
+                            # A signature belongs to its original part, including an empty text part.
+                            target_part = None
+                        elif isinstance(text, str) and not allow_snapshots:
+                            # Append in wire order without extending a signed part.
+                            if not target_parts or target_part is not target_parts[-1] or (target_part and _thought_signature(target_part)):
+                                target_part = None
+                        elif isinstance(text, str) and isinstance(previous_text, str) and not (text.startswith(previous_text) or previous_text.startswith(text)):
+                            # A new fragment follows any intervening parts. A cumulative update stays in its slot.
+                            last_channel_part = next(
+                                (item for item in reversed(target_parts) if isinstance(item.get("text"), str) and bool(item.get("thought")) == is_thought),
+                                None,
+                            )
+                            if last_channel_part is not target_part:
+                                target_part = None
+                        # A chunk-local position can switch from thinking to text (or to a tool).
+                        # Start a native part so flags and signatures stay with their original content.
+                        if target_part is None or (
+                            isinstance(text, str) and ("functionCall" in target_part or is_thought != bool(target_part.get("thought")))
+                        ) or ("functionCall" in part and "text" in target_part):
                             target_part = {}
-                            target_parts[part_idx] = target_part
+                            target_parts.append(target_part)
+                        active_parts[slot] = target_part
                         for part_key, part_value in part.items():
                             if part_key == "text":
-                                merged_text = _merge_text_value(target_part.get("text"), part_value)
+                                previous = target_part.get("text", "")
+                                merged_text = _merge_text_value(previous, part_value, allow_snapshots=allow_snapshots)
                                 if merged_text is not None:
                                     target_part["text"] = merged_text
+                                    if idx == 0 and len(merged_text) > len(previous):
+                                        deltas.append((is_thought, merged_text[len(previous):]))
                                 continue
                             if part_key == "functionCall" and isinstance(part_value, dict):
                                 target_fc = target_part.setdefault("functionCall", {})
@@ -336,20 +421,43 @@ def _merge_stream_payload(aggregate: dict[str, Any] | None, payload: dict[str, A
                                     target_part["functionCall"] = target_fc
                                 for fc_key, fc_value in part_value.items():
                                     if fc_key == "args":
-                                        target_fc["args"] = _merge_args_value(target_fc.get("args"), fc_value)
+                                        target_fc["args"] = _merge_args_value(
+                                            target_fc.get("args"),
+                                            fc_value,
+                                            allow_snapshots=allow_snapshots,
+                                            named_call=bool(part_value.get("name")),
+                                        )
                                     else:
                                         target_fc[fc_key] = fc_value
                                 continue
                             target_part[part_key] = part_value
 
-    for top_key, top_value in payload_dict.items():
+    for top_key, top_value in _present_fields(payload).items():
         if top_key == "candidates":
             continue
-        merged[top_key] = top_value
-    return merged
+        aggregate[top_key] = top_value
+    return deltas
 
 
-async def _iter_sse_payloads(response: Any) -> Any:
+async def _read_stream_error(response: httpx.Response) -> str:
+    if response.is_stream_consumed:
+        with suppress(httpx.ResponseNotRead):
+            return response.content[:_STREAM_ERROR_MAX_BYTES].decode("utf-8", errors="replace")
+        return ""
+    # Skip encoded errors to keep the diagnostic read bounded before decompression.
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return ""
+    prefix = bytearray()
+    with anyio.move_on_after(_STREAM_ERROR_TIMEOUT), suppress(httpx.RequestError, httpx.StreamError):
+        async with aclosing(response.aiter_raw()) as chunks:
+            async for chunk in chunks:
+                prefix.extend(chunk[: _STREAM_ERROR_MAX_BYTES - len(prefix)])
+                if len(prefix) == _STREAM_ERROR_MAX_BYTES:
+                    break
+    return prefix.decode("utf-8", errors="replace")
+
+
+async def _iter_sse_payloads(response: Any) -> AsyncIterator[dict[str, Any] | None]:
     data_lines: list[str] = []
     async for raw_line in response.aiter_lines():
         line = raw_line.strip()
@@ -358,7 +466,10 @@ async def _iter_sse_payloads(response: Any) -> Any:
                 continue
             payload_text = "\n".join(data_lines).strip()
             data_lines = []
-            if not payload_text or payload_text == "[DONE]":
+            if payload_text == "[DONE]":
+                yield None
+                return
+            if not payload_text:
                 continue
             parsed = json.loads(payload_text)
             if isinstance(parsed, dict):
@@ -371,34 +482,22 @@ async def _iter_sse_payloads(response: Any) -> Any:
 
     if data_lines:
         payload_text = "\n".join(data_lines).strip()
-        if payload_text and payload_text != "[DONE]":
+        if payload_text == "[DONE]":
+            yield None
+        elif payload_text:
             parsed = json.loads(payload_text)
             if isinstance(parsed, dict):
                 yield parsed
 
 
 async def _emit_stream_deltas(
-    payload: dict[str, Any],
+    deltas: list[tuple[bool, str]],
     *,
     stream_callback: Callable[[str], None] | None,
     event_sink: Any,
-    seen_text_lengths: dict[int, int],
-    seen_reasoning_lengths: dict[int, int],
     reasoning_started: bool,
 ) -> bool:
-    for idx, part in enumerate(_iter_candidate_parts(payload)):
-        text = part.get("text")
-        if not isinstance(text, str) or not text:
-            continue
-        is_reasoning = bool(part.get("thought"))
-        seen_lengths = seen_reasoning_lengths if is_reasoning else seen_text_lengths
-        previous_length = seen_lengths.get(idx, 0)
-        if len(text) < previous_length:
-            previous_length = 0
-        if len(text) <= previous_length:
-            continue
-        delta = text[previous_length:]
-        seen_lengths[idx] = len(text)
+    for is_reasoning, delta in deltas:
         if event_sink is not None:
             await event_sink.wait_for_capacity()
         if is_reasoning:
@@ -426,23 +525,26 @@ def _parse_response_payload(
     content = candidate.get("content") if isinstance(candidate, dict) else {}
     content_dict = dict(content) if isinstance(content, dict) else {}
     parts = content_dict.get("parts")
-    parts_list = parts if isinstance(parts, list) else []
+    parts_list = list(parts) if isinstance(parts, list) else []
+    if isinstance(parts, list):
+        content_dict["parts"] = parts_list
 
-    text_parts: list[str] = []
-    reasoning_parts: list[str] = []
+    text_parts: list[tuple[bool, str]] = []
     tool_calls: list[ToolCall] = []
 
     for idx, part in enumerate(parts_list):
         if not isinstance(part, dict):
             continue
-        if part.get("thought") and isinstance(part.get("text"), str):
-            reasoning_parts.append(part["text"])
-            continue
         if isinstance(part.get("text"), str):
-            text_parts.append(part["text"])
+            is_thought = bool(part.get("thought"))
+            text_parts.append((is_thought, part["text"]))
+            if is_thought:
+                continue
         function_call = part.get("functionCall")
         if not isinstance(function_call, dict):
             continue
+        if function_call.get("willContinue") is True:
+            raise ValueError("Gemini returned an incomplete tool call")
         tool_call_id = str(function_call.get("id") or f"gemini-call-{idx + 1}")
         arguments = function_call.get("args")
         if isinstance(arguments, dict):
@@ -451,17 +553,23 @@ def _parse_response_payload(
             try:
                 parsed = json.loads(arguments)
             except json.JSONDecodeError:
-                parsed = {}
-            args_dict = dict(parsed) if isinstance(parsed, dict) else {}
-        else:
+                raise ValueError("Gemini returned invalid tool arguments") from None
+            if not isinstance(parsed, dict):
+                raise ValueError("Gemini returned invalid tool arguments")
+            args_dict = parsed
+            function_call = {**function_call, "args": args_dict}
+            parts_list[idx] = {**part, "functionCall": function_call}
+        elif arguments is None and "partialArgs" not in function_call:
             args_dict = {}
+        else:
+            raise ValueError("Gemini returned invalid tool arguments")
         metadata = {
             "provider": "gemini",
             "native_state_key": tool_call_id,
             "native_model_content": dict(content_dict),
             "raw_function_call": dict(function_call),
         }
-        thought_signature = function_call.get("thoughtSignature") or function_call.get("thought_signature")
+        thought_signature = _thought_signature(function_call)
         if thought_signature is not None:
             metadata["thought_signature"] = thought_signature
         call = ToolCall(
@@ -471,24 +579,23 @@ def _parse_response_payload(
             metadata=metadata,
         )
         tool_calls.append(call)
-        if provider_state is not None:
+    if provider_state is not None:
+        for call in tool_calls:
             provider_state.record_tool_call(
                 provider="gemini",
                 model=model,
                 session_id=session_id,
-                tool_call_id=tool_call_id,
+                tool_call_id=call.id,
                 tool_name=call.name,
                 arguments=call.arguments,
                 native_model_content=content_dict,
             )
 
-    result_text = "".join(text_parts)
-    if tool_calls:
-        result_text = ""
+    result_text = "".join(text for thought, text in text_parts if not thought)
 
     result_metadata: dict[str, Any] = {
         "provider": "gemini",
-        "reasoning_content": "".join(reasoning_parts),
+        "reasoning_content": "".join(text for thought, text in text_parts if thought),
     }
     usage = _extract_usage(payload)
     if usage is not None:
@@ -508,10 +615,17 @@ class GeminiNativeProvider:
         api_key_env: str | None = None,
         base_url: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> None:
         self.api_key = api_key or (os.getenv(api_key_env) if api_key_env else None)
         self.base_url = _normalize_base_url(base_url)
         self.extra_headers = dict(extra_headers or {})
+        stream_format = (options or {}).get("stream_format")
+        if stream_format not in (None, "delta", "snapshot"):
+            raise ValueError("Gemini options.stream_format must be delta or snapshot")
+        host = (urlsplit(self.base_url).hostname or "").rstrip(".")
+        google_endpoint = host in {_GEMINI_API_HOST, _VERTEX_AI_API_HOST} or host.endswith(f"-{_VERTEX_AI_API_HOST}")
+        self._stream_format = "delta" if google_endpoint else stream_format
 
     async def chat(
         self,
@@ -534,18 +648,6 @@ class GeminiNativeProvider:
         provider_state = invocation_state.get("_dojo_provider_state")
         if not isinstance(provider_state, ProviderConversationState):
             provider_state = None
-        LOGGER.info(
-            "GeminiNativeProvider.chat start: model=%s session_id=%s stream=%s tools=%d messages=%d event_sink=%s provider_state=%s base_url=%s",
-            model,
-            session_id,
-            stream,
-            len(tools),
-            len(messages),
-            bool(invocation_state.get("_dojo_event_sink")),
-            provider_state is not None,
-            self.base_url,
-        )
-
         body = _messages_to_gemini_request(
             messages,
             tools=tools,
@@ -555,139 +657,212 @@ class GeminiNativeProvider:
             provider_name=self.name,
         )
         event_sink = invocation_state.get("_dojo_event_sink")
+        use_stream = stream and self._stream_format is not None
 
-        try:
-            async with httpx.AsyncClient(timeout=120.0, headers=self.extra_headers) as client:
-                allow_streaming = stream and not tools
-                if stream and tools:
-                    LOGGER.info(
-                        "GeminiNativeProvider switching to non-stream tool-planning request: model=%s session_id=%s tools=%d",
-                        model,
-                        session_id,
-                        len(tools),
-                    )
-                if allow_streaming:
-                    stream_url = f"{self.base_url}/models/{model}:streamGenerateContent"
-                    aggregate_payload: dict[str, Any] | None = None
-                    seen_text_lengths: dict[int, int] = {}
-                    seen_reasoning_lengths: dict[int, int] = {}
-                    reasoning_started = False
-                    chunk_count = 0
-                    text_delta_count = 0
-                    reasoning_delta_count = 0
-                    function_call_chunks = 0
-                    LOGGER.info(
-                        "GeminiNativeProvider opening streaming request: model=%s session_id=%s url=%s",
-                        model,
-                        session_id,
-                        stream_url,
-                    )
-                    async with client.stream("POST", stream_url, params={"alt": "sse", "key": self.api_key}, json=body) as response:
-                        response.raise_for_status()
-                        async for payload in _iter_sse_payloads(response):
-                            chunk_count += 1
-                            before_text = sum(seen_text_lengths.values())
-                            before_reasoning = sum(seen_reasoning_lengths.values())
-                            aggregate_payload = _merge_stream_payload(aggregate_payload, payload)
-                            chunk_function_calls = sum(1 for part in _iter_candidate_parts(payload) if isinstance(part.get("functionCall"), dict))
-                            if chunk_function_calls:
-                                function_call_chunks += 1
+        started_at = time.time()
+        with model_request_log(
+            self.name, model, metadata, requested=stream, effective=use_stream, tool_count=len(tools), max_attempts=1
+        ) as (context, started):
+            stream_error = ""
+            try:
+                headers = httpx.Headers(self.extra_headers)
+                headers["x-goog-api-key"] = self.api_key
+                if use_stream:
+                    headers.setdefault("accept-encoding", "identity")
+                async with httpx.AsyncClient(timeout=120.0, headers=headers) as client:
+                    context["attempt"] = 1
+                    log_model_request("llm_request_attempt", context)
+                    if use_stream:
+                        stream_url = f"{self.base_url}/models/{model}:streamGenerateContent"
+                        allow_snapshots = self._stream_format == "snapshot"
+                        aggregate_payload: dict[str, Any] = {}
+                        active_parts: dict[tuple[int, int], dict[str, Any]] = {}
+                        emitted_chars = {False: 0, True: 0}
+                        buffered_channels: set[bool] = set()
+                        text_chars = reasoning_chars = 0
+                        reasoning_started = False
+                        chunk_count = 0
+                        text_delta_count = 0
+                        reasoning_delta_count = 0
+                        function_call_chunks = 0
+                        stream_done = False
+                        async with client.stream("POST", stream_url, params={"alt": "sse"}, json=body) as response:
+                            context["http_status"] = response.status_code
+                            if response.status_code >= 400:
+                                stream_error = await _read_stream_error(response)
+                            response.raise_for_status()
+                            if not is_event_stream(response):
+                                raise ValueError("stream_invalid_content_type")
+                            log_model_request("llm_request_response", context)
+                            async for payload in _iter_sse_payloads(response):
+                                context["stream_opened"] = True
+                                if payload is None:
+                                    stream_done = True
+                                    break
+                                if "error" in payload:
+                                    raise RuntimeError("Gemini returned an error in the stream")
+                                chunk_count += 1
+                                parts = _iter_candidate_parts(payload)
+                                deltas = _merge_stream_payload(aggregate_payload, payload, active_parts, allow_snapshots=allow_snapshots)
+                                new_text = sum(len(text) for thought, text in deltas if not thought)
+                                new_reasoning = sum(len(text) for thought, text in deltas if thought)
+                                if context["ttfc_ms"] is None and new_text:
+                                    context["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
+                                chunk_function_calls = sum(1 for part in parts if isinstance(part.get("functionCall"), dict))
+                                if chunk_function_calls:
+                                    function_call_chunks += 1
+                                if allow_snapshots and len(buffered_channels) < 2:
+                                    channels = [bool(part.get("thought")) for (candidate, _), part in active_parts.items() if candidate == 0 and "functionCall" not in part]
+                                    # ponytail: Buffer each channel's multipart tail until EOF. Earlier-part updates would need replacement events.
+                                    buffered_channels.update(channel for channel in (False, True) if channels.count(channel) > 1)
+                                if True in buffered_channels and new_reasoning and event_sink is not None and not reasoning_started:
+                                    # Open the reasoning block before emitting the answer, even if its text is buffered.
+                                    await event_sink.wait_for_capacity()
+                                    event_sink.thinking_start()
+                                    reasoning_started = True
+                                live_deltas = [(thought, text) for thought, text in deltas if thought not in buffered_channels]
+                                reasoning_started = await _emit_stream_deltas(
+                                    live_deltas,
+                                    stream_callback=stream_callback,
+                                    event_sink=event_sink,
+                                    reasoning_started=reasoning_started,
+                                )
+                                for thought, text in live_deltas:
+                                    emitted_chars[thought] += len(text)
+                                text_chars += new_text
+                                reasoning_chars += new_reasoning
+                                if new_text:
+                                    text_delta_count += 1
+                                if new_reasoning:
+                                    reasoning_delta_count += 1
+                                if chunk_count <= 3 or new_text or new_reasoning:
+                                    LOGGER.debug(
+                                        "Gemini streaming chunk: model=%s session_id=%s chunk=%d text_chars=%d reasoning_chars=%d function_calls=%d has_candidates=%s",
+                                        model,
+                                        session_id,
+                                        chunk_count,
+                                        text_chars,
+                                        reasoning_chars,
+                                        chunk_function_calls,
+                                        bool(payload.get("candidates")),
+                                    )
+                        if not chunk_count:
+                            raise RuntimeError("Gemini returned an empty streaming response")
+                        candidate = next(iter(aggregate_payload.get("candidates") or []), {})
+                        finish = candidate.get("finishReason")
+                        if finish in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}:
+                            raise RuntimeError("Gemini returned an invalid tool call")
+                        if function_call_chunks and finish != "STOP":
+                            raise RuntimeError("Gemini tool call stream ended without a complete response")
+                        if finish in (None, "", "FINISH_REASON_UNSPECIFIED") and not (stream_done and candidate):
+                            prompt_feedback = aggregate_payload.get("promptFeedback")
+                            block_reason = prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
+                            if candidate or block_reason in (None, "", "BLOCK_REASON_UNSPECIFIED"):
+                                raise RuntimeError("Gemini stream ended without a complete response")
+                        if buffered_channels:
+                            remaining = []
+                            for part in _iter_candidate_parts(aggregate_payload):
+                                text = part.get("text")
+                                thought = bool(part.get("thought"))
+                                if thought in buffered_channels and isinstance(text, str):
+                                    sent = emitted_chars[thought]
+                                    emitted_chars[thought] = max(0, sent - len(text))
+                                    if sent < len(text):
+                                        remaining.append((thought, text[sent:]))
                             reasoning_started = await _emit_stream_deltas(
-                                payload,
+                                remaining,
                                 stream_callback=stream_callback,
                                 event_sink=event_sink,
-                                seen_text_lengths=seen_text_lengths,
-                                seen_reasoning_lengths=seen_reasoning_lengths,
                                 reasoning_started=reasoning_started,
                             )
-                            after_text = sum(seen_text_lengths.values())
-                            after_reasoning = sum(seen_reasoning_lengths.values())
-                            if after_text > before_text:
-                                text_delta_count += 1
-                            if after_reasoning > before_reasoning:
-                                reasoning_delta_count += 1
-                            if chunk_count <= 3 or after_text > before_text or after_reasoning > before_reasoning:
-                                LOGGER.debug(
-                                    "Gemini streaming chunk: model=%s session_id=%s chunk=%d text_chars=%d reasoning_chars=%d function_calls=%d has_candidates=%s",
-                                    model,
-                                    session_id,
-                                    chunk_count,
-                                    after_text,
-                                    after_reasoning,
-                                    chunk_function_calls,
-                                    bool(payload.get("candidates")),
-                                )
-                    if aggregate_payload is None:
-                        raise RuntimeError("Gemini returned an empty streaming response")
-                    result = _parse_response_payload(
-                        aggregate_payload,
-                        provider_state=provider_state,
-                        session_id=session_id,
-                        model=model,
-                    )
-                    if reasoning_started:
-                        if event_sink is not None:
-                            await event_sink.wait_for_capacity()
-                            event_sink.thinking_end()
-                        result.metadata["reasoning_streamed"] = True
-                    LOGGER.info(
-                        "GeminiNativeProvider streaming response complete: model=%s session_id=%s chunks=%d text_delta_chunks=%d reasoning_delta_chunks=%d final_content_len=%d tool_calls=%d reasoning_len=%d",  # noqa
-                        model,
-                        session_id,
-                        chunk_count,
-                        text_delta_count,
-                        reasoning_delta_count,
-                        len(result.content or ""),
-                        len(result.tool_calls),
-                        len(str(result.metadata.get("reasoning_content") or "")),
-                    )
-                    if function_call_chunks:
+                        result = _parse_response_payload(
+                            aggregate_payload,
+                            provider_state=provider_state,
+                            session_id=session_id,
+                            model=model,
+                        )
+                        if reasoning_started:
+                            if event_sink is not None:
+                                await event_sink.wait_for_capacity()
+                                event_sink.thinking_end()
+                            result.metadata["reasoning_streamed"] = True
                         LOGGER.info(
-                            "GeminiNativeProvider observed function calls in streaming response: model=%s session_id=%s chunks_with_function_calls=%d aggregated_tool_calls=%d",
+                            "GeminiNativeProvider streaming response complete: model=%s session_id=%s chunks=%d text_delta_chunks=%d reasoning_delta_chunks=%d final_content_len=%d tool_calls=%d reasoning_len=%d",  # noqa
                             model,
                             session_id,
-                            function_call_chunks,
+                            chunk_count,
+                            text_delta_count,
+                            reasoning_delta_count,
+                            len(result.content or ""),
                             len(result.tool_calls),
+                            len(str(result.metadata.get("reasoning_content") or "")),
                         )
-                    return result
+                        if function_call_chunks:
+                            LOGGER.info(
+                                "GeminiNativeProvider observed function calls in streaming response: model=%s session_id=%s chunks_with_function_calls=%d aggregated_tool_calls=%d",
+                                model,
+                                session_id,
+                                function_call_chunks,
+                                len(result.tool_calls),
+                            )
+                    else:
+                        url = f"{self.base_url}/models/{model}:generateContent"
+                        response = await client.post(url, json=body)
+                        context["http_status"] = response.status_code
+                        response.raise_for_status()
+                        log_model_request("llm_request_response", context)
+            except httpx.ReadTimeout:
+                error = ProviderReadTimeout(self.name, "Gemini 响应超时")
+                LOGGER.warning("%s: model=%s session_id=%s", error, model, session_id)
+                raise error from None
+            except httpx.HTTPStatusError as exc:
+                # Provider bodies and HTTP exceptions can echo credentials. Only retain safe fields.
+                with suppress(httpx.ResponseNotRead, ValueError):
+                    max_context, requested = parse_context_length_error(stream_error if use_stream else exc.response.text)
+                    if max_context is not None or requested is not None:
+                        raise ContextLengthExceededError(
+                            "Gemini API context length exceeded", max_context=max_context, requested_tokens=requested
+                        ) from None
+                error = GeminiHTTPError(exc.response.status_code)
+                LOGGER.warning("%s", error)
+                raise error from None
+            except Exception as exc:
+                if self.api_key in str(exc):
+                    LOGGER.warning("Gemini API request failed (%s)", type(exc).__name__)
+                    raise RuntimeError("Gemini API request failed") from None
+                LOGGER.exception("Error calling Gemini API")
+                raise
 
-                url = f"{self.base_url}/models/{model}:generateContent"
+            if not use_stream:
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Gemini returned a non-object response")
+                result = _parse_response_payload(
+                    payload,
+                    provider_state=provider_state,
+                    session_id=session_id,
+                    model=model,
+                )
                 LOGGER.info(
-                    "GeminiNativeProvider sending non-stream request: model=%s session_id=%s url=%s tools=%d",
+                    "GeminiNativeProvider non-stream response complete: model=%s session_id=%s content_len=%d tool_calls=%d reasoning_len=%d usage_available=%s",
                     model,
                     session_id,
-                    url,
-                    len(tools),
+                    len(result.content or ""),
+                    len(result.tool_calls),
+                    len(str(result.metadata.get("reasoning_content") or "")),
+                    "usage" in result.metadata,
                 )
-                response = await client.post(url, params={"key": self.api_key}, json=body)
-                response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            err_text = exc.response.text
-            max_context, requested = parse_context_length_error(err_text)
-            if max_context is not None or requested is not None:
-                raise ContextLengthExceededError(err_text, max_context=max_context, requested_tokens=requested) from exc
-            LOGGER.exception("Error calling Gemini API: %s", err_text)
-            raise
-        except Exception:
-            LOGGER.exception("Error calling Gemini API")
-            raise
 
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("Gemini returned a non-object response")
-        result = _parse_response_payload(
-            payload,
-            provider_state=provider_state,
-            session_id=session_id,
-            model=model,
-        )
-        LOGGER.info(
-            "GeminiNativeProvider non-stream response complete: model=%s session_id=%s content_len=%d tool_calls=%d reasoning_len=%d usage_available=%s",
-            model,
-            session_id,
-            len(result.content or ""),
-            len(result.tool_calls),
-            len(str(result.metadata.get("reasoning_content") or "")),
-            "usage" in result.metadata,
+        emit(
+            LLMCallEvent(
+                run_id=context["run_id"],
+                invocation_id=context["invocation_id"],
+                provider=self.name,
+                model=model,
+                started_at=started_at,
+                request_ms=int((time.perf_counter() - started) * 1000),
+                ttfc_ms=context["ttfc_ms"],
+                usage=result.metadata.get("usage"),
+            )
         )
         return result

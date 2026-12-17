@@ -6,12 +6,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+import yaml
+
 from dojoagents.agent.loop import AgentLoop
 from dojoagents.agent.session_manager import DojoAgentSessionManager
 from dojoagents.agent.provider_state import ProviderConversationState
-from dojoagents.agent.providers import OpenAICompatibleProvider, UnconfiguredLLMProvider
+from dojoagents.agent.provider_factory import build_llm_provider
+from dojoagents.agent.providers import UnconfiguredLLMProvider
 from dojoagents.config.loader import resolve_provider_config
-from dojoagents.agent.gemini_provider import GeminiNativeProvider
 from dojoagents.config.loader import ConfigStore
 from dojoagents.config.models import AgentsConfig
 from dojoagents.cron.jobs import JobStore
@@ -43,11 +45,11 @@ class _ProfileConfigStore:
         return dict(self._raw)
 
     def redacted(self) -> dict[str, Any]:
-        return asdict(self._snapshot)
+        return ConfigStore._redact_snapshot(self._snapshot)
 
 
 class RuntimeFactory:
-    """Cache Runtime instances by resolved Harness capability profile."""
+    """Cache Runtime instances by resolved capabilities and provider configuration."""
 
     def __init__(self, config_store: ConfigStore, *, host: str = "library") -> None:
         self.config_store = config_store
@@ -68,19 +70,15 @@ class RuntimeFactory:
             "extensions": asdict(config.dojo_extensions),
             "tasks": asdict(config.tasks),
             "chat_cache": asdict(config.chat_cache),
+            # The first configured provider is the fallback when no default is set.
+            "llm_provider": yaml.safe_dump(asdict(config.llm_provider), sort_keys=False),
         }
         return hashlib.sha256(json.dumps(graph, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     def for_profile(self, profile: str = "default") -> "Runtime":
-        from dojoagents.config.loader import _deep_merge, _to_config
+        from dojoagents.config.loader import _to_config
 
-        raw = self.config_store._load_raw()
-        profiles = self.config_store.raw().get("profiles", {})
-        override = profiles.get(profile, {}) if isinstance(profiles, dict) else {}
-        if profile != "default" and not isinstance(override, dict):
-            raise ValueError(f"profile {profile!r} must be a mapping")
-        resolved_raw = _deep_merge(raw, override if isinstance(override, dict) else {})
-        resolved_raw.pop("profiles", None)
+        resolved_raw = self.config_store._resolve_raw(self.config_store.raw(), profile=profile)
         snapshot = _to_config(
             resolved_raw,
             base_dir=self.config_store.path.parent.resolve(),
@@ -294,7 +292,6 @@ class Runtime:
     async def _build_harness_agent(self) -> AgentLoop:
         """Resolve the generic AgentLoop from the frozen capability graph."""
 
-        from dojoagents.agent.providers import OpenAICompatibleProvider, UnconfiguredLLMProvider
         from dojoagents.harnesses.decisions import ToolControlDecision
         from dojoagents.harnesses.runtime import HarnessRuntime
         from dojoagents.memory.manager import MemoryManager
@@ -485,22 +482,8 @@ class Runtime:
         if provider_cfg is None:
             llm_provider: Any = UnconfiguredLLMProvider()
             model = self.config.agent.model or "unconfigured"
-        elif provider_name == "gemini":
-            llm_provider = GeminiNativeProvider(
-                api_key=provider_cfg.api_key,
-                api_key_env=provider_cfg.api_key_env,
-                base_url=provider_cfg.base_url,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            model = self.config.agent.model or provider_cfg.model
         else:
-            llm_provider = OpenAICompatibleProvider(
-                api_key=provider_cfg.api_key,
-                base_url=provider_cfg.base_url,
-                author=provider_cfg.author,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            llm_provider.name = provider_name or "openai"
+            llm_provider = build_llm_provider(provider_name, provider_cfg)
             model = self.config.agent.model or provider_cfg.model
         agent_config = replace(self.config.agent, model=model or "unconfigured")
         memory_worker = SessionMemorySyncWorker(self.session_service, memory) if self.config.sessions.sync_memory else None
@@ -760,29 +743,8 @@ class Runtime:
         if provider_cfg is None:
             provider = UnconfiguredLLMProvider()
             LOGGER.info("Runtime started without LLM provider configuration")
-        elif provider_name == "gemini":
-            provider = GeminiNativeProvider(
-                api_key=provider_cfg.api_key,
-                api_key_env=provider_cfg.api_key_env,
-                base_url=provider_cfg.base_url,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            LOGGER.info(
-                "Runtime selected LLM provider: provider=%s implementation=%s model=%s base_url=%s api_key_present=%s",
-                provider_name,
-                type(provider).__name__,
-                provider_cfg.model,
-                getattr(provider_cfg, "base_url", None),
-                bool(getattr(provider_cfg, "api_key", None) or getattr(provider_cfg, "api_key_env", None)),
-            )
         else:
-            provider = OpenAICompatibleProvider(
-                api_key=provider_cfg.api_key,
-                base_url=provider_cfg.base_url,
-                author=provider_cfg.author,
-                extra_headers=provider_cfg.extra_headers,
-            )
-            provider.name = provider_name or "openai"
+            provider = build_llm_provider(provider_name, provider_cfg)
             LOGGER.info(
                 "Runtime selected LLM provider: provider=%s implementation=%s model=%s base_url=%s api_key_present=%s",
                 provider_name,

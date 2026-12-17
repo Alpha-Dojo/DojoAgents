@@ -53,9 +53,8 @@ from dojoagents.dashboard.sse import (
 )
 from dojoagents.dashboard.auth import get_session_principal
 from dojoagents.sessions.models import SessionPrincipal
-from dojoagents.config.loader import resolve_provider_config
-from dojoagents.agent.providers import OpenAICompatibleProvider
-from dojoagents.agent.gemini_provider import GeminiNativeProvider
+from dojoagents.config.loader import ConfigStore, resolve_provider_config
+from dojoagents.agent.provider_factory import build_llm_provider
 from dojoagents.agent.model_context import ModelContextRegistry
 from dojoagents.agent.token_ledger import SessionTokenLedger
 from dojoagents.logging import LOGGER
@@ -155,21 +154,7 @@ def _sync_runtime_agent_from_config(runtime: Any, provider_name: str | None) -> 
         fallback = provider_name or getattr(config.llm_provider, "default", None)
         return (fallback or "default").strip()
 
-    if selected_provider == "gemini":
-        llm_provider = GeminiNativeProvider(
-            api_key=provider_cfg.api_key,
-            api_key_env=provider_cfg.api_key_env,
-            base_url=provider_cfg.base_url,
-            extra_headers=provider_cfg.extra_headers,
-        )
-    else:
-        llm_provider = OpenAICompatibleProvider(
-            api_key=provider_cfg.api_key,
-            base_url=provider_cfg.base_url,
-            author=provider_cfg.author,
-            extra_headers=provider_cfg.extra_headers,
-        )
-        llm_provider.name = selected_provider
+    llm_provider = build_llm_provider(selected_provider, provider_cfg)
     LOGGER.info(
         "Dashboard synced runtime agent provider: requested=%s selected=%s implementation=%s model=%s base_url=%s api_key_present=%s",
         provider_name,
@@ -510,13 +495,27 @@ def create_app(  # noqa: C901
                 content={"error": "Request body must be a JSON object"},
             )
         # Deep-merge payload into existing raw config, then save
-        from dojoagents.config.loader import _deep_merge
+        from dojoagents.config.loader import _deep_merge, _parse_llm_config, _to_config
 
         current_raw = store.raw()
+        web_patch = payload.get("tools", {}).get("web", {}) if isinstance(payload.get("tools"), dict) else {}
+        if isinstance(web_patch, dict):
+            current_web = current_raw.get("tools", {}).get("web", {})
+            patches = [(web_patch, current_web)]
+            backend_patches = web_patch.get("backends", {})
+            if isinstance(backend_patches, dict):
+                patches.extend((patch, current_web.get("backends", {}).get(name, {})) for name, patch in backend_patches.items() if isinstance(patch, dict))
+            for patch, original in patches:
+                patch.pop("api_key_configured", None)
+                if patch.get("api_key") == "***":
+                    patch.pop("api_key")
+                    if original.get("api_key"):
+                        patch["api_key"] = original["api_key"]
         _restore_redacted_provider_headers(payload, current_raw)
         merged = _deep_merge(current_raw, payload)
         _replace_provider_headers(merged, payload)
         restart_paths = (
+            ("tools", "web"),
             ("harness",),
             ("sessions", "store"),
             ("sessions", "blob_store"),
@@ -534,7 +533,21 @@ def create_app(  # noqa: C901
             return current
 
         requires_restart = any(_at_path(current_raw, path) != _at_path(merged, path) for path in restart_paths)
+        try:
+            _to_config(ConfigStore._resolve_raw(merged))
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=422, content={"error": str(exc)})
         _sync_agent_model_with_default_provider(merged)
+        profiles = merged.get("profiles", {})
+        for profile in [None, *(profiles if isinstance(profiles, dict) else ())]:
+            try:
+                resolved = ConfigStore._resolve_raw(merged, profile=profile)
+                llm = _parse_llm_config(resolved.get("llm_provider", {}))
+                for provider_name, provider_config in llm.providers.items():
+                    build_llm_provider(provider_name, provider_config)
+            except ValueError as exc:
+                error = f"profiles.{profile}: {exc}" if profile is not None else str(exc)
+                return JSONResponse(status_code=422, content={"error": error})
         try:
             store.save_raw(merged)
         except PermissionError as exc:

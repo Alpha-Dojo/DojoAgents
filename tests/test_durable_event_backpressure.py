@@ -85,13 +85,16 @@ async def test_lease_loss_wakes_backpressure_waiter():
     coordinator = Coordinator()
     coordinator.append_events = AsyncMock(side_effect=SessionLeaseLostError("lost"))
     with anyio.fail_after(5):
-        async with anyio.create_task_group() as group:
-            writer = _DurableEventWriter(coordinator, sink, group)
-            for i in range(28):
-                sink.delta(str(i))
-            with pytest.raises(SessionLeaseLostError, match="lost"):
-                await sink.wait_for_capacity()
-            await writer.close()
+        with pytest.raises(BaseExceptionGroup) as failure:
+            async with anyio.create_task_group() as group:
+                writer = _DurableEventWriter(coordinator, sink, group)
+                for i in range(28):
+                    sink.delta(str(i))
+                await writer._done.wait()
+        assert isinstance(failure.value.exceptions[0], SessionLeaseLostError)
+        with pytest.raises(SessionLeaseLostError, match="lost"):
+            await sink.wait_for_capacity()
+        await writer.close()
 
 
 @pytest.mark.anyio
@@ -122,11 +125,11 @@ async def test_gemini_many_reasoning_parts_apply_backpressure():
 
     sink = AgentEventSink(run_id="burst", session_id="s")
     coordinator = Coordinator(0.002)
-    payload = {"candidates": [{"content": {"parts": [{"text": str(i), "thought": True} for i in range(1000)]}}]}
+    deltas = [(True, str(i)) for i in range(1000)]
     with anyio.fail_after(5):
         async with anyio.create_task_group() as group:
             writer = _DurableEventWriter(coordinator, sink, group)
-            started = await _emit_stream_deltas(payload, stream_callback=None, event_sink=sink, seen_text_lengths={}, seen_reasoning_lengths={}, reasoning_started=False)
+            started = await _emit_stream_deltas(deltas, stream_callback=None, event_sink=sink, reasoning_started=False)
             assert started
             await writer.close()
     assert len(coordinator.events) == 1001

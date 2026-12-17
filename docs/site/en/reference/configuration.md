@@ -8,7 +8,15 @@ Configuration is based on `dojoagents/config/loader.py::ConfigStore` and `dojoag
 
 Runtime code reads typed config through `ConfigStore.snapshot()`. The dashboard config API updates user config through `ConfigStore.raw()`, deep merge, and `ConfigStore.save_raw()`. External exposure must use `ConfigStore.redacted()`.
 
+For OpenAI-compatible providers (including Qwen), `max_retries` is a nonnegative integer and defaults to `5`: up to five retries after the initial request, or six attempts total. Set it to `0` to disable retries. Chat and context compression use this value. DojoAgents owns the provider retry loop and fixes the OpenAI SDK retry count at zero to avoid multiplying retries. Connection errors, request timeouts and HTTP 408/409/429/5xx are retryable; an upstream `x-should-retry` header can explicitly allow or forbid retries. Exponential backoff starts at 0.5 seconds, caps at 8 seconds and adds jitter. Valid `retry-after-ms`/`Retry-After` values (seconds or HTTP dates) are honored up to 60 seconds. Longer delays stop automatic retries with the original exception and `retry_after_exceeds_limit`, rather than retrying early. A stream is never restarted after its response opens. This setting does not replay the whole Agent or create another scheduled Run. Native Gemini uses a separate HTTP implementation.
+
+Each HTTP request has a separate `call_id`. The `llm_request_attempt`, `llm_request_retry`, `llm_request_response` and `llm_request_end` events report attempt counts, error types, HTTP status, backoff, elapsed time and the final outcome. A response event means a response was received; `end.outcome` reports success, failure or cancellation. Logs omit messages, tool arguments, credentials and error response bodies. Hosts may collect metrics through the optional `on_llm_request(LLMRequestEvent)` telemetry callback, independently of the log level; existing hooks need not implement it. Cancellation is never retried, and clients are closed on completion.
+
 ## Example
+
+Provider-specific settings go under `llm_provider.providers.<name>.options`. The Gemini adapter always reads streams from Google Gemini and Vertex AI endpoints as deltas. For a custom endpoint, set `options.stream_format` to `delta` if it forwards Gemini chunks as received, or to `snapshot` if it sends cumulative parts. Custom endpoints without this setting use `generateContent` to return a complete response.
+
+OpenAI-compatible providers accept `connect_timeout` in seconds as a finite positive number. It overrides only connection establishment; omitting it preserves the SDK default. Chat, context compression and Strands clients share this setting, while read/write/pool timeouts and retry counts retain their existing values.
 
 ```yaml
 version: 1
@@ -28,6 +36,7 @@ llm_provider:
         X-Tenant-ID: ${OPENAI_TENANT_ID}
         X-Request-Source: dojoagents
       context_window: 128000
+      max_retries: 5
 
 agent:
   max_iterations: 100
@@ -53,7 +62,7 @@ tools:
   web:
     search_backend: ddgs
     extract_backend: fetch
-    # Paid backends such as tavily / serply / exa / firecrawl need api_key or api_key_env
+    # Built-in tavily / serply search needs api_key or api_key_env; see below for new backends
     # api_key_env: TAVILY_API_KEY
     max_extract_urls: 5
     max_content_bytes: 2000000
@@ -186,3 +195,31 @@ Do not add a second YAML parser, environment expansion layer, config singleton, 
 - `dojoagents/dashboard/server.py`
 - `tests/test_config_multi_agent_plan.py`
 - `tests/test_core_contracts.py`
+
+
+## Multiple Web Search backends
+
+`web_search.backend` accepts one name or an array. Arrays search the same query concurrently with `max_concurrency=10`; `limit` applies per backend. Omit backend to use `search_backend`. New backends are `aliyun_iqs`, `perplexity`, and `serper`; legacy backends remain supported.
+
+```yaml
+tools:
+  web:
+    search_backend: aliyun_iqs
+    backends:
+      aliyun_iqs:
+        api_key_env: ALIYUN_IQS_API_KEY
+        engine_type: CNLiteBasic
+        timeout_seconds: 20
+      perplexity:
+        api_key_env: PERPLEXITY_API_KEY
+        search_type: fast
+      serper:
+        api_key_env: SERPER_API_KEY
+```
+
+Each provider uses independent credentials. Restart the runtime after configuration changes: descriptions and available backend enums are generated at construction. A legacy top-level key is used only for the default legacy configuration, never shared across providers. Extraction configuration is unchanged. Configure independent keys in YAML; the settings UI selects the default backend.
+
+Filters: `after_date/before_date` use YYYY-MM-DD; `include_domains/exclude_domains` accept bare domains. IQS CNAuto does not support domain filters. Perplexity-only `snapshot_as_of` requires a timezone and a cutoff within the past 365 days, mutually exclusive with publication filters. Serper-only `tbs` cannot combine with publication dates; custom intervals require account verification. Unsupported combinations fail before any HTTP requests.
+
+
+DojoSDK backend precedence: non-empty `DOJO_DATA_BACKEND` environment variable > YAML `dojosdk.offline.backend` > `auto`. Supported values are `auto`, `huggingface`, and `modelscope`. Overrides apply at runtime without rewriting YAML; restart the service after changes.

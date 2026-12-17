@@ -10,6 +10,7 @@ from dojo.client.sync import Dojo
 from dojo.datasource.config import HFConfig
 
 from dojoagents.config.models import AgentsConfig, DojoSDKConfig
+from dojoagents.config.loader import resolve_data_backend
 
 
 def dojo_client_kwargs(
@@ -27,7 +28,7 @@ def dojo_client_kwargs(
     """Build explicit SDK arguments without mutating process environment."""
     offline_config = HFConfig.from_env()
     offline_config.cache_dir = str(Path(cache_dir).expanduser().resolve())
-    offline_config.backend = backend
+    offline_config.backend = resolve_data_backend(backend)
     offline_config.local_only = local_files_only
     return {
         "api_key": api_key,

@@ -153,6 +153,8 @@ def configure_model_connection(config_path: str | Path = "~/.dojo/agents.yaml") 
             prov_cfg["api_key_env"] = current_prov_cfg["api_key_env"]
     if isinstance(current_prov_cfg.get("extra_headers"), dict):
         prov_cfg["extra_headers"] = dict(current_prov_cfg["extra_headers"])
+    if "options" in current_prov_cfg:
+        prov_cfg["options"] = current_prov_cfg["options"]
 
     providers_section[provider_id] = prov_cfg
     llm_section["default"] = provider_id

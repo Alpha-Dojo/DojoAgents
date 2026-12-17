@@ -54,7 +54,46 @@ def test_explicit_writer_and_sync_client_share_the_same_config(tmp_path: Path, m
 
     assert async_constructor.call_args.kwargs["online"] is True
     assert sync_constructor.call_args.kwargs["online"] is False
-    assert (
-        async_constructor.call_args.kwargs["offline_config"].cache_dir
-        == sync_constructor.call_args.kwargs["offline_config"].cache_dir
-    )
+    assert async_constructor.call_args.kwargs["offline_config"].cache_dir == sync_constructor.call_args.kwargs["offline_config"].cache_dir
+
+
+def test_data_backend_env_overrides_yaml_and_dashboard(tmp_path, monkeypatch):
+    from dojoagents.config.loader import ConfigStore
+    from dojoagents.dashboard.services.app_container import DashboardAppServicesConfig
+
+    monkeypatch.setenv("DOJO_DATA_BACKEND", "modelscope")
+    path = tmp_path / "agents.yaml"
+    path.write_text("dojosdk:\n  offline:\n    backend: huggingface\n")
+    store = ConfigStore(path)
+    config = store.snapshot()
+    assert config.dojosdk.offline.backend == "modelscope"
+    assert DashboardAppServicesConfig.from_agents_config(config).data_backend == "modelscope"
+    assert store.raw()["dojosdk"]["offline"]["backend"] == "huggingface"
+
+
+def test_data_backend_env_overrides_direct_config(tmp_path, monkeypatch):
+    from dojoagents.dashboard.services.app_container import DashboardAppServicesConfig
+    from dojoagents.dojo_sdk import dojo_client_kwargs_from_config
+
+    monkeypatch.setenv("DOJO_DATA_BACKEND", "huggingface")
+    config = _config(tmp_path)
+    assert DashboardAppServicesConfig.from_agents_config(config).data_backend == "huggingface"
+    assert dojo_client_kwargs_from_config(config)["offline_config"].backend == "huggingface"
+
+
+def test_backend_override_normalization_and_fallback(tmp_path, monkeypatch):
+    import pytest
+    from dojoagents.config.loader import _to_config
+    from dojoagents.dojo_sdk import dojo_client_kwargs_from_config
+
+    for value in ("", "   "):
+        monkeypatch.setenv("DOJO_DATA_BACKEND", value)
+        assert _to_config({"dojosdk": {"offline": {"backend": "modelscope"}}}).dojosdk.offline.backend == "modelscope"
+        assert dojo_client_kwargs_from_config(_config(tmp_path))["offline_config"].backend == "modelscope"
+    monkeypatch.setenv("DOJO_DATA_BACKEND", " HuggingFace ")
+    assert _to_config({}).dojosdk.offline.backend == "huggingface"
+    monkeypatch.setenv("DOJO_DATA_BACKEND", "invalid")
+    with pytest.raises(ValueError, match="DOJO_DATA_BACKEND"):
+        _to_config({})
+    monkeypatch.delenv("DOJO_DATA_BACKEND")
+    assert _to_config({}).dojosdk.offline.backend == "auto"
