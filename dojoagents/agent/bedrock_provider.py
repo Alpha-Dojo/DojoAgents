@@ -97,9 +97,33 @@ def _arguments(value):
     return value
 
 
+def _is_haiku_55(model):
+    return model == "anthropic.claude-haiku-5-5" or model.split(".", 1)[-1] == "anthropic.claude-haiku-5-5"
+
+
+def _haiku_no_arg_tools(body):
+    if not _is_haiku_55(body["modelId"]):
+        return set()
+    names = set()
+    for entry in body.get("toolConfig", {}).get("tools", []):
+        spec = entry["toolSpec"]
+        schema = spec["inputSchema"]["json"]
+        # Bare object schemas can be placeholders. Exclude unknown constraints on {}.
+        if (
+            isinstance(schema, dict)
+            and schema.get("type") == "object"
+            and schema.get("properties") == {}
+            and schema.get("required", []) == []
+            and schema.get("additionalProperties", False) is False
+            and schema.keys() <= {"type", "properties", "required", "additionalProperties", "title", "description"}
+        ):
+            names.add(spec["name"])
+    return names
+
+
 def _request(messages, tools, model):
     body = {"modelId": model, "messages": []}
-    if model.split(".", 1)[-1] == "anthropic.claude-haiku-5-5" or model == "anthropic.claude-haiku-5-5":
+    if _is_haiku_55(model):
         body["additionalModelRequestFields"] = {"thinking": {"type": "disabled"}}
     if tools:
         specs = []
@@ -187,12 +211,26 @@ def _usage(raw):
     return dict(prompt_tokens=prompt, completion_tokens=raw["outputTokens"], total_tokens=prompt + raw["outputTokens"], cache_read_tokens=read, cache_write_tokens=write)
 
 
-def _result(blocks, stop, usage, names):
+# Count the block on the wire without retaining the payload. Only _result selects visible output.
+_REDACTED = {"reasoningContent": None}
+
+
+def _is_redacted_reasoning(block):
+    reasoning = block.get("reasoningContent")
+    return len(block) == 1 and isinstance(reasoning, dict) and len(reasoning) == 1 and isinstance(reasoning.get("redactedContent"), bytes)
+
+
+def _result(blocks, stop, usage, names, *, model=""):
     calls, text, ids = [], [], set()
     for block in blocks:
-        if "text" in block:
+        if block is _REDACTED or _is_redacted_reasoning(block):
+            # Other models may require the original reasoning block in the tool follow-up.
+            if stop == "tool_use" and model != "openai.gpt-6-luna" and not model.endswith(".openai.gpt-6-luna"):
+                raise BedrockError("Bedrock tool continuation with reasoning is unsupported for this model")
+            continue
+        if set(block) == {"text"}:
             text.append(block["text"])
-        elif "toolUse" in block:
+        elif set(block) == {"toolUse"}:
             tool = block["toolUse"]
             ident = _tool_id(tool["toolUseId"])
             if tool["name"] not in names or ident in ids:
@@ -218,8 +256,9 @@ def _receipt(response, ctx):
         ctx["aws_request_id"] = request_id
 
 
-def _read_stream(events, ctx, started, callback, response):
+def _read_stream(events, ctx, started, callback, response, *, no_arg_tools=()):
     opened = False
+    saw_tool_delta = False
     blocks = []
     current = None
     stop = None
@@ -252,16 +291,20 @@ def _read_stream(events, ctx, started, callback, response):
             raise BedrockError("Unexpected Bedrock stream block index")
         if kind == "contentBlockStart" and current is None:
             start = data["start"]
-            if "toolUse" in start:
+            if not start:
+                current = {}
+            elif set(start) == {"toolUse"}:
                 current = {"toolUse": {**start["toolUse"], "input": ""}}
-            elif not start or "text" in start:
+            elif set(start) == {"text"}:
                 current = {"text": ""}
             else:
                 raise BedrockError("Unsupported Bedrock stream block")
         elif kind == "contentBlockDelta":
             delta = data["delta"]
-            if "text" in delta:
-                if current is None:
+            if _is_redacted_reasoning(delta) and (not current or current is _REDACTED):
+                current = _REDACTED
+            elif set(delta) == {"text"} and (not current or "text" in current):
+                if not current:
                     current = {"text": ""}
                 value = delta["text"]
                 current["text"] += value
@@ -269,12 +312,19 @@ def _read_stream(events, ctx, started, callback, response):
                     ctx["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
                 if value and callback:
                     anyio.from_thread.run(emit_stream_delta, callback, value)
-            elif "toolUse" in delta and current and "toolUse" in current:
+            elif set(delta) == {"toolUse"} and current and "toolUse" in current:
                 current["toolUse"]["input"] += delta["toolUse"]["input"]
+                saw_tool_delta = True
             else:
                 raise BedrockError("Unsupported Bedrock stream delta")
         elif kind == "contentBlockStop" and current is not None:
-            blocks.append(current)
+            # Haiku may send an empty input delta. Wait for all chunks and reject missing deltas.
+            if saw_tool_delta:
+                tool = current["toolUse"]
+                if tool["input"] == "" and tool["name"] in no_arg_tools:
+                    tool["input"] = {}
+                saw_tool_delta = False
+            blocks.append(current or {"text": ""})
             current = None
         else:
             raise BedrockError("Unexpected Bedrock stream event")
@@ -293,7 +343,7 @@ def _invoke(key, timeout, body, stream, ctx, started, callback, response):
             _receipt(response, ctx)
             if stream:
                 with closing(response["stream"]) as events:
-                    return _read_stream(events, ctx, started, callback, response)
+                    return _read_stream(events, ctx, started, callback, response, no_arg_tools=_haiku_no_arg_tools(body))
             return response["output"]["message"]["content"], response["stopReason"]
     finally:
         _sdk_active.reset(token)
@@ -381,7 +431,7 @@ class BedrockNativeProvider:
                 usage = _usage(raw_usage)
                 if usage and type(raw_usage.get("totalTokens")) is int and raw_usage["totalTokens"] != usage["total_tokens"]:
                     ctx["aws_total_token_difference"] = raw_usage["totalTokens"] - usage["total_tokens"]
-                result = _result(blocks, stop, usage, {t["name"] for t in tools})
+                result = _result(blocks, stop, usage, {t["name"] for t in tools}, model=model)
             except anyio.get_cancelled_exc_class():
                 raise
             except Exception as exc:

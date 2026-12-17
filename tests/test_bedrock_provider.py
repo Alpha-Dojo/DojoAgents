@@ -23,6 +23,9 @@ USAGE = {"inputTokens": 100, "cacheReadInputTokens": 20, "cacheWriteInputTokens"
 START = {"messageStart": {"role": "assistant"}}
 END = {"contentBlockStop": {"contentBlockIndex": 0}}
 TEXT = {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "ok"}}}
+REDACTED = {"reasoningContent": {"redactedContent": b"private-reasoning"}}
+HIDDEN = {"contentBlockDelta": {"contentBlockIndex": 0, "delta": REDACTED}}
+NO_ARGS = {"type": "object", "properties": {}, "additionalProperties": False}
 
 
 def provider(model=LUNA, **kwargs):
@@ -62,17 +65,80 @@ async def test_sdk_bearer_isolation(monkeypatch, caplog):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("model", [LUNA, HAIKU])
-async def test_stream_tools_and_history(monkeypatch, model):
+@pytest.mark.parametrize("stream", [True, False])
+async def test_redacted_reasoning_before_answer(monkeypatch, caplog, stream):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    chunks = []
+    # Luna can send both blocks without contentBlockStart.
+    frames = [
+        START,
+        HIDDEN,
+        END,
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "o"}}},
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "k"}}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {"metadata": {"usage": USAGE}},
+    ]
+    client.converse_stream.return_value = {"stream": (event for event in frames)}
+    client.converse.return_value = {"output": {"message": {"content": [REDACTED, {"text": "ok"}]}}, "stopReason": "end_turn", "usage": USAGE}
+    result = await provider().chat(USER, TOOLS, model=LUNA, stream=stream, stream_callback=chunks.append)
+    assert result.content == "ok" and not result.tool_calls
+    assert chunks == (["o", "k"] if stream else [])
+    assert result.metadata["usage"]["total_tokens"] == 135
+    assert "private-reasoning" not in repr(result) + caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "blocks, error",
+    [
+        ([HIDDEN, END], "incomplete response"),
+        ([HIDDEN], "Incomplete Bedrock stream block"),
+        ([HIDDEN, END, TEXT, END], "block index"),
+        ([HIDDEN, TEXT, END], "stream delta"),
+        ([TEXT, HIDDEN, END], "stream delta"),
+        ([{"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"unknown": "private"}}}}], "stream delta"),
+        ([{"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "private"}}}}], "stream delta"),
+        ([{"contentBlockDelta": {"contentBlockIndex": 0, "delta": {**REDACTED, "text": "private"}}}], "stream delta"),
+    ],
+)
+async def test_invalid_reasoning_stream(monkeypatch, blocks, error):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    frames = [START, *blocks, {"messageStop": {"stopReason": "end_turn"}}]
+    client.converse_stream.return_value = {"stream": (event for event in frames)}
+    chunks = []
+    with pytest.raises(br.BedrockError, match=error) as caught:
+        await provider().chat(USER, [], model=LUNA, stream=True, stream_callback=chunks.append)
+    assert "private" not in str(caught.value) + repr(chunks)
+    client.converse_stream.assert_called_once()
+
+
+def test_reasoning_cannot_silently_drop_required_tool_history():
+    tool = {"toolUse": {"toolUseId": "call_1", "name": "echo", "input": {}}}
+    with pytest.raises(br.BedrockError, match="tool continuation"):
+        br._result([REDACTED, tool], "tool_use", None, {"echo"}, model=HAIKU)
+    signed = {"reasoningContent": {"reasoningText": {"text": "private", "signature": "private"}}}
+    with pytest.raises(br.BedrockError, match="Unexpected Bedrock output block"):
+        br._result([signed, tool], "tool_use", None, {"echo"}, model=LUNA)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("model, hidden", [(LUNA, False), (HAIKU, False), (LUNA, True)])
+async def test_stream_tools_and_history(monkeypatch, model, hidden):
     client = Mock()
     monkeypatch.setattr(br, "_client", lambda *_: client)
     events = []
     monkeypatch.setattr(br, "emit", events.append)
     tool = {"toolUseId": "call_1", "name": "echo"}
-    stream = [START, {"contentBlockStart": {"contentBlockIndex": 0, "start": {"toolUse": tool}}}]
+    stream = [START, {"contentBlockStart": {"contentBlockIndex": 0, "start": {}}}, HIDDEN, HIDDEN, END] if hidden else [START]
+    index = 1 if hidden else 0
+    stream.append({"contentBlockStart": {"contentBlockIndex": index, "start": {"toolUse": tool}}})
     for chunk in ('{"word":', '"你好"}'):
-        stream.append({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": chunk}}}})
-    stream.extend([END, {"messageStop": {"stopReason": "tool_use"}}, {"metadata": {"usage": USAGE}}])
+        stream.append({"contentBlockDelta": {"contentBlockIndex": index, "delta": {"toolUse": {"input": chunk}}}})
+    stream.extend([{"contentBlockStop": {"contentBlockIndex": index}}, {"messageStop": {"stopReason": "tool_use"}}, {"metadata": {"usage": USAGE}}])
     final = [START, TEXT, END, {"messageStop": {"stopReason": "end_turn"}}, {"metadata": {"usage": USAGE}}]
     client.converse_stream.side_effect = [{"stream": (e for e in seq)} for seq in (stream, final)]
     deltas = []
@@ -94,6 +160,96 @@ async def test_stream_tools_and_history(monkeypatch, model):
     assert ("additionalModelRequestFields" in body) == (model == HAIKU)
     assert body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"] == {"json": {"type": "object"}}
     assert not client.converse.called and client.close.call_count == 2
+
+
+def tool_block(index, name, *chunks):
+    tool = {"toolUseId": f"call_{index}", "name": name}
+    yield {"contentBlockStart": {"contentBlockIndex": index, "start": {"toolUse": tool}}}
+    for chunk in chunks:
+        yield {"contentBlockDelta": {"contentBlockIndex": index, "delta": {"toolUse": {"input": chunk}}}}
+    yield {"contentBlockStop": {"contentBlockIndex": index}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("model", [HAIKU, "jp.anthropic.claude-haiku-5-5", "anthropic.claude-haiku-5-5"])
+async def test_haiku_empty_input_is_scoped_to_the_declared_tool(monkeypatch, model):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    tools = [
+        {"name": "echo", "parameters": NO_ARGS},
+        {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+        {"name": "list", "parameters": {"type": "object", "properties": {}, "required": []}},
+    ]
+    frames = [
+        START, *tool_block(0, "echo", ""), *tool_block(1, "lookup", "", '{"id":', "42}"), *tool_block(2, "list", ""),
+        {"messageStop": {"stopReason": "tool_use"}}, {"metadata": {"usage": USAGE}},
+    ]
+    client.converse_stream.return_value = {"stream": (e for e in frames)}
+    result = await provider(model).chat(USER, tools, model=model, stream=True)
+    assert [(t.id, t.name, t.arguments) for t in result.tool_calls] == [("call_0", "echo", {}), ("call_1", "lookup", {"id": 42}), ("call_2", "list", {})]
+    assert result.metadata["usage"]["total_tokens"] == 135
+    client.converse_stream.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("model", [LUNA, "qwen.qwen3-32b-v1:0", "deepseek.v3.2", "us.anthropic.claude-sonnet-5-5"])
+async def test_other_bedrock_models_keep_strict_tool_json(monkeypatch, model):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    tools = [{"name": "echo", "parameters": NO_ARGS}]
+    for chunk in ("{}", ""):
+        frames = [START, *tool_block(0, "echo", chunk), {"messageStop": {"stopReason": "tool_use"}}]
+        client.converse_stream.return_value = {"stream": (e for e in frames)}
+        if chunk:
+            result = await provider(model).chat(USER, tools, model=model, stream=True)
+            assert result.tool_calls[0].arguments == {}
+        else:
+            with pytest.raises(br.BedrockError, match="Invalid Bedrock tool JSON"):
+                await provider(model).chat(USER, tools, model=model, stream=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "schema, chunks",
+    [
+        ({"type": "object"}, [""]),
+        ({"type": "object", "properties": {"optional": {"type": "string"}}}, [""]),
+        ({**NO_ARGS, "required": ["id"]}, [""]),
+        ({**NO_ARGS, "minProperties": 1}, [""]),
+        ({**NO_ARGS, "allOf": [{"required": ["id"]}]}, [""]),
+        (NO_ARGS, []),
+        (NO_ARGS, [" "]),
+        (NO_ARGS, ["", "{"]),
+    ],
+)
+async def test_haiku_does_not_repair_ambiguous_or_broken_inputs(monkeypatch, schema, chunks):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    tools = [{"name": "first", "parameters": NO_ARGS}, {"name": "echo", "parameters": schema}]
+    frames = [START, *tool_block(0, "first", "{}"), *tool_block(1, "echo", *chunks), {"messageStop": {"stopReason": "tool_use"}}]
+    client.converse_stream.return_value = {"stream": (e for e in frames)}
+    with pytest.raises(br.BedrockError, match="Invalid Bedrock tool JSON"):
+        await provider(HAIKU).chat(USER, tools, model=HAIKU, stream=True)
+    client.converse_stream.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_haiku_empty_input_rejected_outside_completed_stream(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    tools = [{"name": "echo", "parameters": NO_ARGS}]
+    chat = provider(HAIKU).chat
+    frames = [START, *tool_block(0, "echo", "")]
+    for events in [frames, frames[:-1] + [{"messageStop": {"stopReason": "tool_use"}}], frames + [{"messageStop": {"stopReason": "max_tokens"}}]]:
+        client.converse_stream.return_value = {"stream": (e for e in events)}
+        with pytest.raises(br.BedrockError):
+            await chat(USER, tools, model=HAIKU, stream=True)
+    block = {"toolUse": {"toolUseId": "call_0", "name": "echo", "input": ""}}
+    client.converse.return_value = {"output": {"message": {"content": [block]}}, "stopReason": "tool_use"}
+    with pytest.raises(br.BedrockError, match="Invalid Bedrock tool JSON"):
+        await chat(USER, tools, model=HAIKU)
+    with pytest.raises(br.BedrockError, match="Invalid Bedrock tool JSON"):
+        br._request([*USER, {"role": "assistant", "content": [block]}], tools, HAIKU)
 
 
 @pytest.mark.anyio
@@ -306,6 +462,34 @@ def test_region_defaults_legacy_url_and_rejections():
             bedrock_location(url, region)
 
 
+@pytest.mark.parametrize("selection", ["bedrock", " bedrock ", "bedrock:" + LUNA])
+@pytest.mark.parametrize("providers", [{}, {"openai": {"model": "ordinary"}}])
+def test_missing_strict_provider_never_builds_a_fallback(monkeypatch, selection, providers):
+    from dojoagents.config.loader import _parse_llm_config
+    from dojoagents.dashboard import server
+
+    runtime = Mock()
+    runtime.config_store.snapshot.return_value.llm_provider = _parse_llm_config({"providers": providers})
+    build = Mock()
+    monkeypatch.setattr(server, "build_llm_provider", build)
+    with pytest.raises(ValueError, match="Bedrock provider is not configured"):
+        server._prepare_chat_model(runtime, Mock(), selection)
+    build.assert_not_called()
+
+
+def test_strict_selection_uses_provider_defaults(monkeypatch):
+    from dojoagents import config
+    from dojoagents.config.loader import _parse_llm_config, resolve_provider_config
+    from dojoagents.config.models import ProviderDefaults
+
+    llm = _parse_llm_config({"providers": {"custom": {"models": ["ordinary", "other"]}}})
+    assert resolve_provider_config(llm, "other")[1].model == "other"
+    monkeypatch.setitem(config._PROVIDER_DEFAULTS, "other", ProviderDefaults(strict_selection=True))
+    with pytest.raises(ValueError, match="Other provider is not configured"):
+        resolve_provider_config(llm, "other")
+    assert resolve_provider_config(llm, "custom:other")[1].model == "other"
+
+
 def test_bedrock_explicit_selection_does_not_fall_back():
     from dojoagents.config.loader import _parse_llm_config, resolve_provider_config
 
@@ -352,7 +536,7 @@ def test_default_resolution_keeps_compatible_provider_defaults():
     from dojoagents.config.loader import _parse_llm_config, resolve_provider_config
 
     llm = _parse_llm_config({"providers": {"custom": {"model": "one", "api_key": "wide", "model_keys": {"one": "scoped"}}}})
-    for selected in ("default", "custom", "unknown:one"):
+    for selected in ("default", "custom", "unknown", "unknown:one"):
         name, cfg = resolve_provider_config(llm, selected)
         assert (name, cfg.api_key, cfg.max_retries) == ("custom", "wide", 5)
     assert resolve_provider_config(llm, "custom:one")[1].api_key == "scoped"
