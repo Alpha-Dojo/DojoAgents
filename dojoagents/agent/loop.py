@@ -314,7 +314,8 @@ class DojoStrandsModelBridge(Model):
         invocation_state: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
-        dojo_msgs = strands_to_dojo_messages(messages, system_prompt)
+        provider_messages = getattr(self.llm_provider, "prepare_strands_messages", strands_to_dojo_messages)
+        dojo_msgs = provider_messages(messages, system_prompt)
         dojo_tools = []
         if tool_specs:
             for spec in tool_specs:
@@ -380,7 +381,7 @@ class DojoStrandsModelBridge(Model):
                         requested_tokens=exc.requested_tokens,
                     )
                     if compressed:
-                        dojo_msgs = strands_to_dojo_messages(agent.messages, system_prompt)
+                        dojo_msgs = provider_messages(agent.messages, system_prompt)
                         res = await self.llm_provider.chat(
                             dojo_msgs,
                             dojo_tools,
@@ -783,7 +784,9 @@ class AgentLoop:
 
             provider_name = str(getattr(self.llm_provider, "name", type(self.llm_provider).__name__))
             model_id = str(self.config.model or "unconfigured")
-            base_url = str(getattr(self.provider_config, "base_url", None) or getattr(self.llm_provider, "base_url", None) or "")
+            base_url = getattr(self.llm_provider, "cache_base_url", None)
+            if not isinstance(base_url, str):
+                base_url = str(getattr(self.provider_config, "base_url", None) or getattr(self.llm_provider, "base_url", None) or "")
             descriptor = self.harness_descriptor
             context = CacheContext(
                 provider=provider_name,
@@ -1376,6 +1379,9 @@ class AgentLoop:
         invocation_state["_dojo_context_window"] = session_max_tokens
 
         model = DojoStrandsModelBridge(self.usage_llm_provider, model_id)
+        invocation_state["_dojo_local_context"] = provider_cfg.context_lookup_mode == "local"
+        invocation_state["_dojo_context_cap"] = cap
+        invocation_state["_dojo_context_bridge"] = model
         model.update_config(context_window_limit=session_max_tokens)
 
         # 3. Convert history
@@ -1450,7 +1456,7 @@ class AgentLoop:
                         "content": [
                             {
                                 "toolResult": {
-                                    "status": "success",
+                                    "status": "error" if msg.get("status") == "error" else "success",
                                     "toolUseId": msg.get("tool_call_id"),
                                     "name": msg.get("name"),
                                     "content": [{"text": tool_content or ""}],
@@ -1495,7 +1501,7 @@ class AgentLoop:
             compressed_history = await self.compressor.compress(
                 history_msgs,
                 self.usage_llm_provider,
-                self.config.model,
+                model_id,
                 memory_manager=self.memory_manager,
                 session_id=request.session_id,
             )
@@ -1582,7 +1588,7 @@ class AgentLoop:
             compressor=self.compressor,
             policy=compression_policy,
             llm_provider=self.usage_llm_provider,
-            model=self.config.model,
+            model=model_id,
             memory_manager=self.memory_manager,
             enabled=compression_enabled,
             model_context_registry=self.model_context_registry,

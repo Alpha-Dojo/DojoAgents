@@ -6,7 +6,7 @@ import hmac
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 RunStatus = Literal["running", "cancellation_requested", "completed", "failed", "cancelled"]
@@ -337,6 +337,7 @@ class SessionEvent:
 
 
 class ModelRequestDetails(TypedDict):
+    region: NotRequired[str]
     stream_requested: bool
     stream_effective: bool
     stream_opened: bool
@@ -536,6 +537,9 @@ class ContextUsageSnapshot:
     parent_run_id: str | None = None
     manifest_mismatch: bool = False
     schema_version: int = 1
+    model_context_window: int = 0
+    compression_threshold_ratio: float = 0.8
+    compression_count: int = 0
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -587,6 +591,7 @@ class ContextUsageSummary:
     session_peak: ContextUsageSnapshot | None = None
     history: tuple[ContextUsageSnapshot, ...] = ()
     next_cursor: str | None = None
+    token_state: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
 from dojoagents.agent.compressor import _estimate_tokens_rough
@@ -211,6 +211,14 @@ class UsageCollector:
             invocation_category=scope.category,
             operation=scope.operation,
         )
+        state = getattr((metadata or {}).get("_dojo_token_ledger"), "state", None)
+        if state is not None:
+            snapshot = replace(
+                snapshot,
+                model_context_window=state.model_context_window,
+                compression_threshold_ratio=state.compression_threshold_ratio,
+                compression_count=state.compression_count,
+            )
         if snapshot.manifest_mismatch:
             LOGGER.warning(
                 "Context usage prompt manifest mismatch: " "run_id=%s turn_id=%s invocation_id=%s",
@@ -413,6 +421,10 @@ class MeteredLLMProvider:
         except BaseException as exc:
             cancelled = isinstance(exc, anyio.get_cancelled_exc_class())
             if collector is not None:
+                # A rejected completion can still carry actual billable token counts.
+                failed_usage = getattr(exc, "provider_usage", None)
+                if not isinstance(failed_usage, dict):
+                    failed_usage = None
                 # Cancellation metadata is part of the durable usage ledger.
                 # Shield only this bounded write so the provider operation
                 # itself remains promptly cancellable.
@@ -421,7 +433,7 @@ class MeteredLLMProvider:
                         await collector.record(
                             provider=provider_name,
                             model=model,
-                            metadata=None,
+                            metadata={"usage": failed_usage} if failed_usage else None,
                             messages=messages,
                             content="",
                             status=("cancelled" if cancelled else "failed"),
@@ -440,6 +452,7 @@ class MeteredLLMProvider:
                         model=model,
                         provider=provider_name,
                         started_at=started_at.timestamp(),
+                        usage=failed_usage,
                         request_ms=max(0, int((time.perf_counter() - started) * 1000)),
                         status=("cancelled" if cancelled else "failed"),
                         error_code=type(exc).__name__,

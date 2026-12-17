@@ -95,10 +95,22 @@ class TokenCompressionHook:
             return False
 
         if isinstance(max_context, int) and max_context > 0:
-            ledger.state.update_context_window(max_context)
+            local = invocation_state.get("_dojo_local_context")
+            if local:
+                ledger.state.session_max_tokens = min(ledger.state.session_max_tokens, max_context)
+                LOGGER.warning("Local context limited by upstream: configured=%s limit=%s", ledger.state.model_context_window, max_context)
+            else:
+                ledger.state.update_context_window(max_context)
+                cap = invocation_state.get("_dojo_context_cap")
+                if isinstance(cap, int) and cap > 0:
+                    ledger.state.session_max_tokens = min(max_context, cap)
+            invocation_state["_dojo_context_window"] = ledger.state.session_max_tokens
+            bridge = invocation_state.get("_dojo_context_bridge")
+            if bridge is not None:
+                bridge.update_config(context_window_limit=ledger.state.session_max_tokens)
             provider = str(ledger.state.provider or "")
             model_id = str(ledger.state.model_id or "")
-            if self.model_context_registry is not None and provider and model_id:
+            if not local and self.model_context_registry is not None and provider and model_id:
                 self.model_context_registry.note_context_window(provider, model_id, max_context)
 
         if isinstance(requested_tokens, int) and requested_tokens > 0:

@@ -86,6 +86,8 @@ def model_request_log(provider: str, model: str, metadata: dict | None, *, reque
                 "declared_tool_count": tool_count,
                 "ttfc_ms": context["ttfc_ms"],
             }
+            if context.get("region"):
+                pending.model_request["region"] = context["region"]
         log_model_request(
             "llm_request_end",
             context,

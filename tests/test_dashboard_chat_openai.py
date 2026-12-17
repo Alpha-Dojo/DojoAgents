@@ -150,6 +150,19 @@ def test_completion_request_promotes_history_from_messages():
     assert info["event_format"] == "dojo.v2"
 
 
+def test_prepare_chat_model_resolves_provider_selection(monkeypatch):
+    from types import SimpleNamespace
+
+    from dojoagents.dashboard import server
+
+    monkeypatch.setattr(server, "_sync_runtime_agent_from_config", lambda runtime, selection: "model-id")
+    runtime = SimpleNamespace(agent=SimpleNamespace(llm_provider=SimpleNamespace(name="example")))
+    for selection in ("example", " example ", "example:model-id", " example:model-id "):
+        request, _ = server._completion_request({"model": selection, "messages": [{"role": "user", "content": "hello"}]})
+        server._prepare_chat_model(runtime, request, selection)
+        assert request.metadata["model_override"] == "model-id"
+
+
 def test_sync_runtime_agent_from_config_uses_native_gemini_provider():
     from dojoagents.agent.gemini_provider import GeminiNativeProvider
     from dojoagents.config.models import AgentsConfig, LLMConfig, LLMProviderConfig, AgentConfig

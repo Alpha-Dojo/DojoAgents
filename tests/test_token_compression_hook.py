@@ -112,3 +112,20 @@ async def test_unchanged_or_rejected_compression_does_not_update_agent_or_ledger
     assert changed is False
     assert agent.messages is original and state.compression_count == 0
     sink.context_compacted.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_local_overflow_never_expands_or_leaks_window():
+    ledger = SessionTokenLedger(None)
+    state = ledger.load_or_create("s", provider="p", model_id="m", model_context_window=128000, session_max_tokens=64000, compression_threshold_ratio=0.7)
+    registry, bridge = MagicMock(), MagicMock()
+    hook = TokenCompressionHook(
+        compressor=MagicMock(), policy=TokenCompressionPolicy(0.7), llm_provider=None, model="m", memory_manager=None, enabled=True, model_context_registry=registry
+    )
+    invocation = {"_dojo_token_ledger": ledger, "_dojo_local_context": True, "_dojo_context_bridge": bridge}
+    for limit, expected in [(96000, 64000), (32000, 32000)]:
+        await hook.handle_context_length_exceeded(None, invocation, max_context=limit, requested_tokens=None)
+        assert invocation["_dojo_context_window"] == state.session_max_tokens == expected
+        bridge.update_config.assert_called_with(context_window_limit=expected)
+        assert state.model_context_window == 128000
+        registry.note_context_window.assert_not_called()
