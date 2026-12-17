@@ -287,20 +287,19 @@ def resolve_provider_config(
     llm: LLMConfig,
     requested_name: str | None = None,
 ) -> tuple[str | None, LLMProviderConfig | None]:
-    if not llm.providers:
-        return None, None
     requested = requested_name.strip() if isinstance(requested_name, str) else ""
     if requested and requested in llm.providers:
         return _default_selection(requested, llm.providers[requested])
-    if ":" in requested:
-        provider_name, model = requested.split(":", 1)
-        provider = llm.providers.get(provider_name)
-        if provider is None and get_provider_defaults(provider_name).strict_selection:
-            raise ValueError(f"{provider_name.capitalize()} provider is not configured")
-        if provider is not None:
-            if model in provider_model_candidates(provider):
-                return provider_name, _provider_for_model(provider, model)
-            raise ValueError(f"Model {model!r} is not configured for provider " f"{provider_name!r}")
+    provider_name, separator, model = requested.partition(":")
+    provider = llm.providers.get(provider_name)
+    if provider is None and get_provider_defaults(provider_name).strict_selection:
+        raise ValueError(f"{provider_name.capitalize()} provider is not configured")
+    if not llm.providers:
+        return None, None
+    if separator and provider is not None:
+        if model in provider_model_candidates(provider):
+            return provider_name, _provider_for_model(provider, model)
+        raise ValueError(f"Model {model!r} is not configured for provider {provider_name!r}")
     if requested and requested != "default":
         matches = [(name, provider, model) for name, provider in llm.providers.items() for model in provider_model_candidates(provider) if model == requested]
         if len(matches) == 1:
