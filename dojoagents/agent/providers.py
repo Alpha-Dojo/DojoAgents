@@ -789,6 +789,96 @@ class OpenAICompatibleProvider:
         actual_model = self._model_name(model)
 
         try:
+            request_started = time.perf_counter()
+            request_started_wall = time.time()
+            try:
+                sanitized_messages = [
+                    ({k: v for k, v in m.items() if k != "name"} if isinstance(m, dict) else m)
+                    for m in messages
+                ]
+                formatted_tools = [{"type": "function", "function": tool} for tool in tools]
+                create_kwargs: dict[str, Any] = {
+                    "model": actual_model,
+                    "messages": sanitized_messages,
+                    "stream": stream,
+                }
+                if formatted_tools:
+                    create_kwargs["tools"] = formatted_tools
+                create_kwargs.update(options)
+                if include_raw_response:
+                    result = await self._raw_completion(client, create_kwargs, request_context)
+                    outcome = "succeeded" if result.metadata["raw_response"]["http_status"] < 400 else "failed"
+                    return result
+                response = await self._request_with_retries(client, create_kwargs, request_context)
+                request_context["stream_opened"] = stream
+            except Exception as e:
+                err_msg = str(e)
+                max_context, requested = parse_context_length_error(err_msg)
+                if max_context is not None or requested is not None:
+                    LOGGER.warning(
+                        "Context length exceeded for model %s: max=%s requested=%s",
+                        model,
+                        max_context,
+                        requested,
+                    )
+                    raise ContextLengthExceededError(
+                        err_msg,
+                        max_context=max_context,
+                        requested_tokens=requested,
+                    ) from e
+                raise
+
+            if stream:
+                full_content = []
+                full_reasoning = []
+                tool_calls_buffer: dict[int, dict[str, Any]] = {}
+                stream_usage: dict[str, int] | None = None
+                event_sink = (metadata or {}).get("_dojo_event_sink")
+                reasoning_started = False
+                reasoning_ended = False
+                content_started = False
+                coalesce = getattr((metadata or {}).get("_dojo_request"), "channel", None) == "job"
+                pending_reasoning: list[str] = []
+                pending_text: list[str] = []
+                reasoning_chars = text_chars = 0
+                last_reasoning_flush = last_text_flush = time.monotonic()
+                # Stream timing markers must exist before the loop: they are read on
+                # every chunk, so a missing initializer raises UnboundLocalError.
+                first_chunk_at: float | None = None
+                first_content_at: float | None = None
+                last_chunk_at: float | None = None
+
+                async def flush_reasoning() -> None:
+                    nonlocal reasoning_chars, last_reasoning_flush
+                    if pending_reasoning:
+                        await event_sink.wait_for_capacity()
+                        event_sink.thinking_delta("".join(pending_reasoning))
+                        pending_reasoning.clear()
+                        reasoning_chars = 0
+                        last_reasoning_flush = time.monotonic()
+
+                async def flush_text() -> None:
+                    nonlocal text_chars, last_text_flush
+                    if stream_callback is not None and pending_text:
+                        await emit_stream_delta(stream_callback, "".join(pending_text))
+                        pending_text.clear()
+                        text_chars = 0
+                        last_text_flush = time.monotonic()
+
+                async for chunk in response:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        stream_usage = self._usage_dict(chunk_usage)
+                    if not chunk.choices:
+                        continue
+                    last_chunk_at = time.perf_counter()
+                    if first_chunk_at is None:
+                        # Reasoning chunks count as the first token: users still wait
+                        # for them, and providers bill them.
+                        first_chunk_at = last_chunk_at
+                    choice = chunk.choices[0]
+                    delta = choice.delta
+                    if event_sink is not None:
             with model_request_log(
                 self.name, actual_model, metadata, requested=stream, effective=stream, tool_count=len(tools), max_attempts=self.max_retries + 1
             ) as (request_context, call_started):
