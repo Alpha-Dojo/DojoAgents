@@ -9,7 +9,7 @@ from dojoagents.config.models import AgentConfig, LLMProviderConfig
 from dojoagents.tools.registry import ToolRegistry
 from dojoagents.tools.executor import ToolExecutor
 from dojoagents.tools.sandbox import SandboxPolicy
-from dojoagents.memory.provider import MemoryProvider
+from dojoagents.memory.interfaces.provider import MemoryProvider
 from dojoagents.memory.manager import MemoryManager as PluggableMemoryManager
 
 

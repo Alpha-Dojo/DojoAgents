@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import re
 
-
 SESSION_PATH_COMPONENT_MAX_LENGTH = 80
 SESSION_HASH_LENGTH = 12
 

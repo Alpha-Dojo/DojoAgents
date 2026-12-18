@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from dojoagents.memory.local_memory import LocalMemoryProvider
-from dojoagents.memory.skill_summary import (
+from dojoagents.memory.stores.local_memory import LocalMemoryProvider
+from dojoagents.harnesses.built_in.financial.memory.skill_summary import (
     GENERATED_SKILL_NAME_MAX_LENGTH,
     SESSION_HASH_LENGTH,
     SkillSummaryMemoryProvider,
@@ -14,9 +14,7 @@ from dojoagents.memory.skill_summary import (
 
 
 def test_short_session_id_keeps_legacy_generated_skill_name() -> None:
-    assert SkillSummaryMemoryProvider._generated_skill_name("Session-123") == (
-        "generated-session-123"
-    )
+    assert SkillSummaryMemoryProvider._generated_skill_name("Session-123") == ("generated-session-123")
 
 
 def test_long_session_id_name_is_bounded_stable_and_hashed() -> None:
@@ -105,9 +103,7 @@ async def test_local_memory_uses_safe_bounded_name_and_round_trips(tmp_path: Pat
     assert memory_file.is_file()
     assert len(memory_file.name) <= GENERATED_SKILL_NAME_MAX_LENGTH
     assert await provider.retrieve_memory(session_id, "ignored") == "persistent summary"
-    assert await provider.prefetch("ignored", session_id=session_id) == (
-        "[CONSOLIDATED MEMORY FROM PREVIOUS TURNS]:\npersistent summary"
-    )
+    assert await provider.prefetch("ignored", session_id=session_id) == ("[CONSOLIDATED MEMORY FROM PREVIOUS TURNS]:\npersistent summary")
     assert not list(tmp_path.glob(".session_*.tmp"))
 
 

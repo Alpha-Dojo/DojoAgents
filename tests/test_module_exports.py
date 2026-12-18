@@ -123,6 +123,7 @@ class TestHarnessExports:
             "HarnessTurnState",
             "InvalidHarnessError",
             "LifecycleManager",
+            "MemoryPolicySpec",
             "ToolControlDecision",
             "TurnContext",
             "validate_harness",

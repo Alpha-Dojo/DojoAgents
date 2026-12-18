@@ -110,6 +110,25 @@ class ToolsConfig:
 class MemoryConfig:
     provider: str = "skill_summary"
     generated_skill_dir: str = "~/.dojo/skills/generated"
+    mode: str = "legacy"
+    root: str = "~/.dojo/memory/v1"
+    extract: bool = False
+    recall: bool = False
+    holdings: bool = False
+    dispatch: str = "local"
+    indexed: bool = True
+    token_budget: int = 1024
+    auto_skill_drafts: bool = False
+
+    def __post_init__(self):
+        if type(self.token_budget) is not int or self.token_budget < 0:
+            raise ValueError("invalid memory token budget")
+        if self.dispatch not in ("local", "managed"):
+            raise ValueError("memory.dispatch must be local or managed")
+        if self.mode not in ("legacy", "scoped") or not isinstance(self.root, str) or not self.root.strip():
+            raise ValueError("invalid memory mode or root")
+        if any(type(flag) is not bool for flag in (self.extract, self.recall, self.holdings, self.indexed, self.auto_skill_drafts)):
+            raise ValueError("memory permissions must be boolean")
 
 
 @dataclass(frozen=True)

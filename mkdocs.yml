@@ -125,6 +125,9 @@ nav:
       - dojo.v2 协议: reference/dojo-v2-protocol.md
       - Dashboard API: reference/dashboard-api.md
       - Tool Contracts: reference/tool-contracts.md
+      - Memory Contracts: reference/memory-contracts.md
+      - Memory & Skill Telemetry: reference/memory-telemetry.md
+      - Skill Lifecycle: reference/skill-lifecycle.md
       - Plugin Manifest: reference/plugin-manifest.md
       - Gateway Adapters: reference/gateway-adapters.md
       - DojoSDK: reference/dojo-sdk.md

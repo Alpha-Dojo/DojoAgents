@@ -568,6 +568,7 @@ def _to_config(raw: dict[str, Any], *, base_dir: Path | None = None, source_raw:
         agent=agent,
         tools=tools,
         memory=MemoryConfig(
+            **{key: memory_raw[key] for key in ("mode", "root", "extract", "recall", "holdings", "dispatch", "indexed", "token_budget", "auto_skill_drafts") if key in memory_raw},
             provider=memory_raw.get("provider", "skill_summary"),
             generated_skill_dir=memory_raw.get("generated_skill_dir", "~/.dojo/skills/generated"),
         ),

@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from dojoagents.memory.interfaces.contracts import MemoryPolicySpec
+from dojoagents.memory.layers import PersonalLayers
+
 from .base import HarnessDescriptor
 
 
@@ -64,6 +67,7 @@ class MCPSourceSpec(ComponentSpec):
 @dataclass(frozen=True)
 class MemoryProviderSpec(ComponentSpec):
     provider: Any = None
+    layers: PersonalLayers | None = None
 
 
 @dataclass(frozen=True)
@@ -142,3 +146,8 @@ class HarnessCapabilities:
     services: tuple[ServiceSpec, ...] = ()
     surfaces: tuple[SurfaceAdapterSpec, ...] = ()
     state_codec: Any | None = None
+    memory_policy: MemoryPolicySpec | None = None
+    memory_store: Any | None = None
+    skill_provider: Any | None = None
+    skill_store: Any | None = None
+    skill_evidence: Any | None = None

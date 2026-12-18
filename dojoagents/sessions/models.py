@@ -297,7 +297,10 @@ class TurnRecord:
     updated_at: datetime = field(default_factory=utc_now)
     schema_version: int = 1
 
+    memory_source: JsonValue = None
+
     def __post_init__(self) -> None:
+        _json_value(self.memory_source, "memory_source")
         for value, name in (
             (self.session_uid, "session_uid"),
             (self.session_id, "session_id"),
@@ -779,9 +782,12 @@ class HistoryQuery:
 class TurnQuery:
     limit: int = 50
     cursor: str | None = None
+    after_sequence: int = -1
 
     def __post_init__(self) -> None:
         _positive_limit(self.limit)
+        if self.after_sequence < -1:
+            raise ValueError("invalid turn boundary")
 
 
 @dataclass(frozen=True)

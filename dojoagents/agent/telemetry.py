@@ -2,7 +2,7 @@
 
 DojoAgents is a public framework and must not carry project-specific storage
 semantics. This module lets a host application (e.g. dojoagent-service) observe
-LLM calls, tool calls and run boundaries via *neutral* events, then decide for
+LLM calls, tools, memory, Skills and run boundaries via *neutral* events, then decide for
 itself how to persist them (usage tables, run-timing rows, a trace backend).
 
 Design constraints (mirrors OpenTelemetry GenAI semantic-convention guidance):
@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import logging
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import time
+from uuid import uuid4
 from typing import Any, Mapping, Protocol
 
 LOGGER = logging.getLogger("dojoagents.telemetry")
@@ -119,6 +121,86 @@ class RunEvent:
     latency_ms: int = 0
 
 
+@dataclass(frozen=True)
+class MemoryRef:
+    """Stable semantic asset and exact revision, never the content."""
+
+    asset_id: str
+    revision_id: str
+
+
+@dataclass(frozen=True)
+class SkillRef:
+    skill_id: str
+    version_id: str = ""
+    binding_id: str = ""
+    resource_id: str = ""
+    producer_harness_id: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Activity:
+    operation: str
+    event_id: str = field(default_factory=lambda: uuid4().hex)
+    started_at: float = field(default_factory=time)
+    latency_ms: float = 0
+    run_id: str = field(default_factory=current_run_id)
+    session_id: str = ""
+    turn_id: str = ""
+    invocation_id: str = ""
+    call_id: str = ""
+    job_id: str = ""
+    tenant_id: str = ""
+    user_id: str = ""
+    project_id: str = ""
+    harness_id: str = ""
+    phase: str = ""
+    purpose: str = ""
+    policy_version: str = ""
+    dispatch: str = ""
+    origin: str = ""
+    status: str = "succeeded"
+    reason: str = ""
+    error_code: str | None = None
+    count: int = 0
+    input_count: int | None = None
+    size_bytes: int | None = None
+    command: str = ""
+    branch: str = ""
+    provider: str = ""
+    model: str = ""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemoryEvent(_Activity):
+    """A memory operation or observation. Delivery does not imply relevance."""
+
+    branch: str = "user"
+    layer: str = ""
+    generation: str = ""
+    epoch: int | None = None
+    indexed: bool | None = None
+    budget: int | None = None
+    items: tuple[MemoryRef, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class SkillEvent(_Activity):
+    """Catalog visibility, resource access, delivery or a lifecycle operation."""
+
+    skills: tuple[SkillRef, ...] = ()
+
+
+class MemoryTelemetryHook(Protocol):
+    def on_memory_event(self, event: MemoryEvent) -> None: ...
+
+
+class SkillTelemetryHook(Protocol):
+    def on_skill_event(self, event: SkillEvent) -> None: ...
+
+
 class TelemetryHook(Protocol):
     """Contract a host implements to receive framework events."""
 
@@ -129,18 +211,41 @@ class TelemetryHook(Protocol):
     def on_run_end(self, event: RunEvent) -> None: ...
 
 
-_HOOKS: list[TelemetryHook] = []
+Hook = TelemetryHook | MemoryTelemetryHook | SkillTelemetryHook
+_HOOKS: list[Hook] = []
+_CALLBACKS = {
+    LLMRequestEvent: "on_llm_request",
+    LLMCallEvent: "on_llm_call_end",
+    ToolCallEvent: "on_tool_call_end",
+    RunEvent: "on_run_end",
+    MemoryEvent: "on_memory_event",
+    SkillEvent: "on_skill_event",
+}
 
 
-def register(hook: TelemetryHook) -> None:
+def has_activity_hooks() -> bool:
+    """Old LLM-only sinks should not enable per-run memory tracking."""
+    return bool(_ACTIVITY_HOOKS)
+
+
+_ACTIVITY_HOOKS: set[int] = set()
+
+
+def register(hook: Hook) -> None:
     """Add a hook. Idempotent per instance; safe to call once at startup."""
     if hook not in _HOOKS:
         _HOOKS.append(hook)
+        try:
+            if callable(getattr(hook, "on_memory_event", None)) or callable(getattr(hook, "on_skill_event", None)):
+                _ACTIVITY_HOOKS.add(id(hook))
+        except Exception:
+            LOGGER.warning("Cannot inspect activity hook %s", type(hook).__name__)
 
 
-def unregister(hook: TelemetryHook) -> None:
+def unregister(hook: Hook) -> None:
     try:
-        _HOOKS.remove(hook)
+        registered = _HOOKS.pop(_HOOKS.index(hook))
+        _ACTIVITY_HOOKS.discard(id(registered))
     except ValueError:
         pass
 
@@ -149,21 +254,21 @@ def emit(event: object) -> None:
     """Fan an event out to every hook. Never raises."""
     if not _HOOKS:
         return
-    for hook in _HOOKS:
+    method = _CALLBACKS.get(type(event))
+    if not method:
+        method = next((name for kind, name in _CALLBACKS.items() if isinstance(event, kind)), None)
+    if not method:
+        return
+    for hook in tuple(_HOOKS):
         try:
-            if isinstance(event, LLMRequestEvent):
-                callback = getattr(hook, "on_llm_request", None)
-                if callback is not None:
-                    callback(event)
-            elif isinstance(event, LLMCallEvent):
-                hook.on_llm_call_end(event)
-            elif isinstance(event, ToolCallEvent):
-                hook.on_tool_call_end(event)
-            elif isinstance(event, RunEvent):
-                hook.on_run_end(event)
-        except Exception:  # noqa: BLE001 - telemetry must never fail the run
-            LOGGER.warning("telemetry hook %r failed for %s", hook, type(event).__name__, exc_info=True)
+            callback = getattr(hook, method, None)
+            if callback is not None:
+                callback(event)
+        except Exception:
+            # Sink errors can themselves contain sensitive application payloads.
+            LOGGER.warning("telemetry hook %s failed for %s", type(hook).__name__, type(event).__name__)
 
 
 def _reset_for_tests() -> None:
     _HOOKS.clear()
+    _ACTIVITY_HOOKS.clear()

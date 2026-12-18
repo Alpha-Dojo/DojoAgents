@@ -21,6 +21,7 @@ class LegacyRuntimeContributions:
     task_harness_factory: Callable[[Any, Any], tuple[Any, ...]] | None = None
     task_directories: tuple[Any, ...] = ()
     pipeline_directories: tuple[Any, ...] = ()
+    memory_provider: Any | None = None
 
     def build_task_harnesses(self, task_manager: Any, config: Any) -> tuple[Any, ...]:
         if self.task_harness_factory is None:

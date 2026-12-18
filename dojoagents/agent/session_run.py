@@ -9,6 +9,7 @@ from typing import Any
 import anyio
 
 from dojoagents.agent.events import AgentEvent, AgentEventSink
+from dojoagents.memory.interfaces.dispatch import MemoryDispatch
 from dojoagents.agent.models import AgentResponse, ChatRequest
 from dojoagents.agent.providers import ProviderReadTimeout
 from dojoagents.harnesses.base import HarnessDescriptor
@@ -287,7 +288,9 @@ class CanonicalAgentRun:
     event_writer: _DurableEventWriter
     heartbeat: _RunHeartbeat
     agent_id: str
-    memory_sync_worker: SessionMemorySyncWorker | None = None
+    memory_sync_worker: SessionMemorySyncWorker | MemoryDispatch | None = None
+    memory_usage: dict | None = None
+    skill_usage: list | None = None
     recovering: bool = False
     replay_from_start: bool = False
     message_base: int = 0
@@ -304,7 +307,7 @@ class CanonicalAgentRun:
         model: str,
         agent_id: str,
         event_sink: AgentEventSink | None = None,
-        memory_sync_worker: SessionMemorySyncWorker | None = None,
+        memory_sync_worker: SessionMemorySyncWorker | MemoryDispatch | None = None,
         task_group: anyio.abc.TaskGroup,
         owner_cancel_scope: anyio.CancelScope,
     ) -> "CanonicalAgentRun":
@@ -332,6 +335,10 @@ class CanonicalAgentRun:
             raise HarnessSessionIncompatibleError(f"session is bound to harness {session.harness_id!r}, not {descriptor.id!r}")
 
         history = await service.history(principal, request.session_id, HistoryQuery(limit=10_000))
+        messages = list(history.items)
+        while history.next_cursor:
+            history = await service.history(principal, request.session_id, HistoryQuery(limit=10_000, cursor=history.next_cursor))
+            messages.extend(history.items)
         recovering = bool(request.metadata.get("_dojo_recovering"))
         pending_messages: tuple[SessionMessageRecord, ...] = ()
         if recovering:
@@ -340,7 +347,11 @@ class CanonicalAgentRun:
         replay_from_start = recovering and len(pending_messages) <= 1
         metadata = dict(request.metadata)
         metadata["defer_run_done"] = True
-        durable_history = [_history_message(item) for item in history.items]
+        if isinstance(memory_sync_worker, MemoryDispatch):
+            metadata["history"] = []
+            durable_history = []
+        else:
+            durable_history = [_history_message(item) for item in messages]
         if recovering and not replay_from_start:
             durable_history.extend(_history_message(item) for item in pending_messages)
             metadata["history"] = durable_history
@@ -356,10 +367,12 @@ class CanonicalAgentRun:
             request = replace(request, metadata=metadata)
 
         turns = await service.turns(principal, request.session_id, TurnQuery(limit=10_000))
+        while turns.next_cursor:
+            turns = await service.turns(principal, request.session_id, TurnQuery(limit=10_000, cursor=turns.next_cursor))
         turn_sequence = max((item.sequence for item in turns.items), default=0) + 1
         message_sequence = (
             max(
-                (item.sequence for item in (*history.items, *pending_messages)),
+                (item.sequence for item in (*messages, *pending_messages)),
                 default=0,
             )
             + 1
@@ -556,11 +569,22 @@ class CanonicalAgentRun:
         await self.persist_transcript(transcript, response)
         await self._prepare_terminal()
         completion = {"stopped": response.metadata.get("stopped")}
+        if self.skill_usage:
+            completion["skill_usage"] = self.skill_usage
+        if self.memory_usage:
+            completion["memory_usage"] = self.memory_usage
         if isinstance(response.metadata.get("session_tokens"), dict):
             completion["session_tokens"] = dict(response.metadata["session_tokens"])
         if isinstance(response.metadata.get("cache"), dict):
             completion["cache"] = dict(response.metadata["cache"])
+        source = None
+        if isinstance(self.memory_sync_worker, MemoryDispatch) and not response.metadata.get("error"):
+            source = self.memory_sync_worker.describe(self.request)
+        if isinstance(self.memory_sync_worker, MemoryDispatch) and self.memory_sync_worker.config.dispatch == "managed" and not source:
+            source = {"owner": "managed", "action": "DISCARD"}
         turn = TurnRecord(
+            memory_source=source,
+            schema_version=2 if source else 1,
             session_uid=self.session_uid,
             session_id=self.request.session_id,
             run_id=self.coordinator.run_id,
@@ -584,6 +608,12 @@ class CanonicalAgentRun:
                 "tool_steps": len(response.metadata.get("tool_trace") or ()),
             },
         )
+        if isinstance(self.memory_sync_worker, MemoryDispatch):
+            from dojoagents.memory.telemetry import memory_call
+
+            action = (source or {}).get("action", "DISCARD")
+            with memory_call("disposition", layer="L0", reason=action, branch="rsi" if action == "PROPOSE_KNOWLEDGE" else "user", count=int(action != "DISCARD")):
+                pass
         if self.coordinator.terminal_event is not None:
             self.event_sink.replay(self.coordinator.terminal_event.payload)
         LOGGER.info(
@@ -594,7 +624,11 @@ class CanonicalAgentRun:
         )
         if self.memory_sync_worker is not None:
             try:
-                await self.memory_sync_worker.sync_pending(principal, self.request.session_id)
+                if isinstance(self.memory_sync_worker, MemoryDispatch):
+                    if source and self.memory_sync_worker.config.dispatch == "local":
+                        await self.memory_sync_worker.wake(principal, self.request.session_id, source["source"]["project"])
+                else:
+                    await self.memory_sync_worker.sync_pending(principal, self.request.session_id)
             except Exception:
                 LOGGER.exception("Post-commit session memory sync failed")
         return committed

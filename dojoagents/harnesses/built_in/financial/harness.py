@@ -179,14 +179,17 @@ class FinancialHarness:
                 contributor=turn_scope_prompt,
             ),
         ):
-            builder.add_prompt_contributor(spec)
-        builder.add_memory_provider(
-            MemoryProviderSpec(
-                "financial.memory.skill-summary",
-                source,
-                provider=lambda _runtime: self.memory_provider,
-            )
-        )
+            if spec.phase != "memory" or (context.config.memory.mode == "legacy" and context.config.memory.dispatch == "local"):
+                builder.add_prompt_contributor(spec)
+        if context.config.memory.mode == "scoped":
+            from .memory import FinancialMemoryProvider
+
+            from .memory.skills import FinancialSkillProvider
+
+            builder.set_memory_provider(FinancialMemoryProvider(), version="1")
+            builder.set_skill_provider(FinancialSkillProvider())
+        elif context.config.memory.dispatch == "local":
+            builder.add_memory_provider(MemoryProviderSpec("financial.memory.skill-summary", source, provider=lambda _runtime: self.memory_provider))
         built_in_skills = Path(dojoagents.__file__).resolve().parent / "skills" / "built_in"
         builder.add_skill_source(SkillSourceSpec("financial.skills.built-in", source, provider=built_in_skills))
         builder.add_skill_source(SkillSourceSpec("financial.skills.user", source, provider=context.config.skills.dir))
@@ -393,6 +396,7 @@ class FinancialHarness:
             )
 
         return LegacyRuntimeContributions(
+            memory_provider=self.memory_provider if root_config.memory.provider == "skill_summary" else None,
             artifact_adapter=FinancialArtifactAdapter(),
             presenter_factory=ToolResultPresenterRegistry,
             behavior=FinancialLegacyBehavior(),

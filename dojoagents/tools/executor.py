@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import anyio
 import time
 from typing import Any
@@ -92,7 +94,9 @@ class ToolExecutor:
 
         token = active_session_id.set(session_id)
         started_at = time.perf_counter()
-        with collect_tool_timing() as timing:
+        from dojoagents.memory.telemetry import bind_tool
+
+        with collect_tool_timing() as timing, bind_tool(call.id) if call.name in ("skill_view", "skills_list", "skill_manage") else nullcontext():
             try:
                 with timing.span("sandbox_check", "guard"):
                     self.sandbox.check_tool(call.name)

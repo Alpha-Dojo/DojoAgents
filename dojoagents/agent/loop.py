@@ -20,6 +20,7 @@ from dojoagents.agent.empty_assistant import (
     empty_assistant_user_message,
     last_assistant_turn_empty,
 )
+from dojoagents.memory.interfaces.dispatch import MemoryDispatch
 from dojoagents.agent.models import AgentResponse, ChatRequest, ToolCall
 from dojoagents.agent.providers import LLMProvider
 from dojoagents.config.models import AgentConfig
@@ -30,6 +31,7 @@ from dojoagents.skills.manager import SkillManager
 from dojoagents.tasks.manager import TaskPromptManager
 from dojoagents.tools.executor import ToolExecutor
 from dojoagents.agent.telemetry import bind_run_id
+from dojoagents.memory.telemetry import observe_run, remember_projection, memory_call
 from dojoagents.logging import LOGGER
 
 from dojoagents.agent.think_scrubber import StreamingThinkScrubber
@@ -286,6 +288,7 @@ class DojoStrandsModelBridge(Model):
     def __init__(self, llm_provider: Any, model_id: str):
         self.llm_provider = ensure_metered_provider(llm_provider)
         self._model_id = model_id
+        self.before_send = None
         self._config = {"context_window_limit": 128000}
 
     def update_config(self, **model_config: Any) -> None:
@@ -349,6 +352,8 @@ class DojoStrandsModelBridge(Model):
                     len(dojo_tools),
                     str((invocation_state or {}).get("session_id") or ""),
                 )
+                if self.before_send:
+                    await self.before_send()
                 res = await self.llm_provider.chat(
                     dojo_msgs,
                     dojo_tools,
@@ -381,6 +386,8 @@ class DojoStrandsModelBridge(Model):
                     )
                     if compressed:
                         dojo_msgs = strands_to_dojo_messages(agent.messages, system_prompt)
+                        if self.before_send:
+                            await self.before_send()
                         res = await self.llm_provider.chat(
                             dojo_msgs,
                             dojo_tools,
@@ -745,6 +752,11 @@ class AgentLoop:
         """Run one turn with optional canonical persistence and Harness lifecycle hooks."""
 
         canonical_run = None
+        scoped = isinstance(self.memory_sync_worker, MemoryDispatch)
+        if scoped and request.metadata.get("_dojo_recovering"):
+            raise PermissionError("cannot safely replay scoped transcript without its original pin")
+        if scoped and (not request.memory_source or not request.memory_source.is_private_user(request.user_id)):
+            request = replace(request, context={}, runtime_content=None, quant=None, metadata={"persist_session": request.metadata.get("persist_session", True)})
         active_request = request
         active_sink = event_sink
         if self.session_service is not None and request.metadata.get("persist_session", True) is not False:
@@ -765,6 +777,8 @@ class AgentLoop:
             )
             active_request = canonical_run.request
             active_sink = canonical_run.event_sink
+        if scoped:
+            active_request = replace(active_request, metadata={**active_request.metadata, "history": []})
         active_request.metadata["_dojo_task_group"] = task_group
         from dojoagents.multi_agent.team import current_agent_team
 
@@ -864,7 +878,7 @@ class AgentLoop:
             from dojoagents.harnesses.state import HarnessSessionState
 
             state = HarnessSessionState()
-            if canonical_run is not None and self.harness_descriptor is not None:
+            if not scoped and canonical_run is not None and self.harness_descriptor is not None:
                 capabilities = getattr(self.harness_runtime, "capabilities", None)
                 codec = getattr(capabilities, "state_codec", None)
                 state_handle = self.session_service.harness_session(
@@ -918,8 +932,17 @@ class AgentLoop:
         # Telemetry context: run_id resolved just above; events emitted anywhere
         # in the tree (LLM provider, tool executor) inherit it. Scoped to the run
         # like the usage collector, so no metadata side channel is needed.
-        with bind_usage_collector(collector), bind_run_id(run_id):
+        from dojoagents.memory.skill_manager import skill_access
+
+        with (
+            bind_usage_collector(collector),
+            bind_run_id(run_id),
+            skill_access(active_request),
+            observe_run(active_request, collector.harness_id, turn_id, self.memory_sync_worker),
+        ):
             try:
+                if scoped:
+                    await self.skill_manager.prepare(self.harness_descriptor.id)
                 turn_result = await self._run_core(
                     active_request,
                     event_sink=active_sink,
@@ -948,6 +971,9 @@ class AgentLoop:
                 if callable(before_commit):
                     await before_commit()
                 if canonical_run is not None:
+                    if scoped:
+                        await self.skill_manager.validate_skills()
+                        canonical_run.skill_usage = self.skill_manager.usage()
                     await canonical_run.commit(response, transcript=turn_result.transcript)
                 if cache_plan is not None and cache_collector is not None:
                     cache_ref = cache_plan.cache_id[:16]
@@ -1031,6 +1057,10 @@ class AgentLoop:
         turn_context: Any | None = None,
         canonical_run: Any | None = None,
     ) -> _AgentTurnResult:
+        worker = self.memory_sync_worker
+        projection = None
+        if isinstance(worker, MemoryDispatch):
+            projection = await self.memory_manager.project(worker, request, self.config.model, canonical_run)
         plugin_registry = get_plugin_registry()
         used_tokens = 0
         remaining_tokens = getattr(self.config, "session_max_tokens", 500000)
@@ -1308,6 +1338,10 @@ class AgentLoop:
                     "attachments",
                 )
             )
+        if projection:
+            remember_projection(projection)
+            blocks.append(projection.text)
+            context_sources.append(PromptContextSource("core.memory.private", "memory", projection.text, "core:memory-manager", "memory"))
         system = "\n\n".join(block for block in blocks if block)
 
         # Plan activation check
@@ -1369,13 +1403,27 @@ class AgentLoop:
         invocation_state["_dojo_token_ledger"] = token_ledger
         invocation_state["_dojo_event_sink"] = event_sink
         invocation_state["_dojo_compression_policy"] = compression_policy
-        invocation_state["_dojo_provider_state"] = self.provider_state
+        invocation_state["_dojo_provider_state"] = ProviderConversationState() if isinstance(worker, MemoryDispatch) else self.provider_state
         invocation_state["_dojo_image_turn"] = image_turn
         invocation_state["_dojo_context_sources"] = tuple(context_sources)
         invocation_state["_dojo_base_context_source_count"] = len(context_sources)
         invocation_state["_dojo_context_window"] = session_max_tokens
 
         model = DojoStrandsModelBridge(self.usage_llm_provider, model_id)
+        if projection or isinstance(worker, MemoryDispatch):
+
+            async def validate_projection():
+                if isinstance(worker, MemoryDispatch):
+                    await self.skill_manager.validate_skills()
+                if projection:
+                    with memory_call("validate", layer="L3"):
+                        await projection.validate()
+                if projection and canonical_run is not None:
+                    usage = canonical_run.memory_usage
+                    usage["model"] = model_id
+                    usage["used"] = [row["revision"] for row in projection.rows]
+
+            model.before_send = validate_projection
         invocation_state["_dojo_local_context"] = provider_cfg.context_lookup_mode == "local"
         invocation_state["_dojo_context_cap"] = cap
         invocation_state["_dojo_context_bridge"] = model

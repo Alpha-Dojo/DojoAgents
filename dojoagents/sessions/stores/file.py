@@ -704,15 +704,15 @@ class FileSessionStore:
     async def list_turns(self, principal: SessionPrincipal, session_id: str, query: TurnQuery) -> TurnPage:
         def operation(state: dict[str, Any]) -> TurnPage:
             session = self._session_for(state, principal, session_id)
-            records = sorted(
-                (_turn(item) for item in state["turns"].get(session.session_uid, [])),
-                key=lambda item: item.sequence,
-            )
+            marker = query.after_sequence
             scope_hash = cursor_scope_hash(principal.tenant_id, principal.user_id, {"session_id": session_id})
             if query.cursor:
-                marker = int(decode_cursor(query.cursor, self.cursor_secret, scope_hash)["sort"][0])
-                records = [item for item in records if item.sequence > marker]
-            page = records[: query.limit]
+                marker = max(marker, int(decode_cursor(query.cursor, self.cursor_secret, scope_hash)["sort"][0]))
+            records = sorted(
+                (item for item in state["turns"].get(session.session_uid, []) if item["sequence"] > marker),
+                key=lambda item: item["sequence"],
+            )
+            page = [_turn(item) for item in records[: query.limit]]
             next_cursor = None
             if len(records) > query.limit:
                 next_cursor = encode_cursor(

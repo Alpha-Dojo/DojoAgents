@@ -456,6 +456,11 @@ class MeteredLLMProvider:
             raise
         finally:
             active_invocation.reset(token)
+        result_meta = getattr(result, "metadata", None)
+        if pending is not None and isinstance(metadata, dict) and "_dojo_context_bridge" in metadata and not (isinstance(result_meta, dict) and result_meta.get("error")):
+            from dojoagents.memory.telemetry import model_response
+
+            model_response(messages, pending.invocation_id)
         if collector is not None:
             await collector.record(
                 provider=provider_name,
