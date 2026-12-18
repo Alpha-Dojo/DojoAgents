@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from dojoagents.config import get_provider_defaults
 from dojoagents.config.models import (
     AgentConfig,
     AgentsConfig,
@@ -134,7 +135,7 @@ def _provider_config(name: str, raw: dict[str, Any]) -> LLMProviderConfig:
     connect_timeout = raw.get("connect_timeout")
     if connect_timeout is not None and (type(connect_timeout) not in (int, float) or not math.isfinite(connect_timeout) or connect_timeout <= 0):
         raise ValueError(f"llm_provider.providers.{name}.connect_timeout must be finite and positive")
-    max_retries = raw.get("max_retries", 5)
+    max_retries = raw.get("max_retries", get_provider_defaults(name).max_retries)
     if type(max_retries) is not int or max_retries < 0:
         raise ValueError(f"llm_provider.providers.{name}.max_retries must be a nonnegative integer")
     options = raw.get("options", {})
@@ -276,22 +277,29 @@ def _provider_for_model(
     )
 
 
+def _default_selection(name: str, provider: LLMProviderConfig) -> tuple[str, LLMProviderConfig]:
+    if provider.model and get_provider_defaults(name).strict_selection:
+        return name, _provider_for_model(provider, provider.model)
+    return name, provider
+
+
 def resolve_provider_config(
     llm: LLMConfig,
     requested_name: str | None = None,
 ) -> tuple[str | None, LLMProviderConfig | None]:
-    if not llm.providers:
-        return None, None
     requested = requested_name.strip() if isinstance(requested_name, str) else ""
     if requested and requested in llm.providers:
-        return requested, llm.providers[requested]
-    if ":" in requested:
-        provider_name, model = requested.split(":", 1)
-        provider = llm.providers.get(provider_name)
-        if provider is not None:
-            if model in provider_model_candidates(provider):
-                return provider_name, _provider_for_model(provider, model)
-            raise ValueError(f"Model {model!r} is not configured for provider " f"{provider_name!r}")
+        return _default_selection(requested, llm.providers[requested])
+    provider_name, separator, model = requested.partition(":")
+    provider = llm.providers.get(provider_name)
+    if provider is None and get_provider_defaults(provider_name).strict_selection:
+        raise ValueError(f"{provider_name.capitalize()} provider is not configured")
+    if not llm.providers:
+        return None, None
+    if separator and provider is not None:
+        if model in provider_model_candidates(provider):
+            return provider_name, _provider_for_model(provider, model)
+        raise ValueError(f"Model {model!r} is not configured for provider {provider_name!r}")
     if requested and requested != "default":
         matches = [(name, provider, model) for name, provider in llm.providers.items() for model in provider_model_candidates(provider) if model == requested]
         if len(matches) == 1:
@@ -300,7 +308,7 @@ def resolve_provider_config(
     name = llm.default if isinstance(llm.default, str) and llm.default in llm.providers else None
     if name is None:
         name = next(iter(llm.providers))
-    return name, llm.providers[name]
+    return _default_selection(name, llm.providers[name])
 
 
 def _reject_unknown_keys(raw: dict[str, Any], allowed: set[str], section: str) -> None:

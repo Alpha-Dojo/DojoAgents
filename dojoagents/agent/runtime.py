@@ -764,11 +764,10 @@ class Runtime:
         else:
             provider = build_llm_provider(provider_name, provider_cfg)
             LOGGER.info(
-                "Runtime selected LLM provider: provider=%s implementation=%s model=%s base_url=%s api_key_present=%s",
+                "Runtime selected LLM provider: provider=%s implementation=%s model=%s api_key_present=%s",
                 provider_name,
                 type(provider).__name__,
                 provider_cfg.model,
-                getattr(provider_cfg, "base_url", None),
                 bool(getattr(provider_cfg, "api_key", None) or getattr(provider_cfg, "api_key_env", None)),
             )
         memory = MemoryManager()

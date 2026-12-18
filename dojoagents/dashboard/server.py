@@ -157,12 +157,11 @@ def _sync_runtime_agent_from_config(runtime: Any, provider_name: str | None) -> 
 
     llm_provider = build_llm_provider(selected_provider, provider_cfg)
     LOGGER.info(
-        "Dashboard synced runtime agent provider: requested=%s selected=%s implementation=%s model=%s base_url=%s api_key_present=%s",
+        "Dashboard synced runtime agent provider: requested=%s selected=%s implementation=%s model=%s api_key_present=%s",
         provider_name,
         selected_provider,
         type(llm_provider).__name__,
         provider_cfg.model,
-        getattr(provider_cfg, "base_url", None),
         bool(getattr(provider_cfg, "api_key", None) or getattr(provider_cfg, "api_key_env", None)),
     )
     agent.llm_provider = llm_provider
@@ -187,6 +186,14 @@ def _sync_runtime_agent_from_config(runtime: Any, provider_name: str | None) -> 
             default_context_window=config.agent.default_context_window,
         )
     return provider_cfg.model
+
+
+def _prepare_chat_model(runtime: Any, request: ChatRequest, selection: str | None) -> None:
+    model = _sync_runtime_agent_from_config(runtime, selection)
+    provider = getattr(getattr(runtime.agent, "llm_provider", None), "name", None)
+    selection = selection.strip() if isinstance(selection, str) else selection
+    if isinstance(provider, str) and isinstance(selection, str) and (selection == provider or selection.startswith(f"{provider}:")):
+        request.metadata["model_override"] = model
 
 
 def _decode_request_context(surface: Any, value: Any) -> Any:
@@ -595,7 +602,7 @@ def create_app(  # noqa: C901
         model = info["model"]
         event_format = info.get("event_format", "openai.v1")
         try:
-            _sync_runtime_agent_from_config(runtime, model)
+            _prepare_chat_model(runtime, req, model)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
         sessions = getattr(runtime, "sessions", None)
@@ -701,8 +708,9 @@ def create_app(  # noqa: C901
         req = replace(req, principal=principal, user_id=principal.user_id)
         manager: AgentRunManager = app.state.agent_run_manager
         try:
-            _sync_runtime_agent_from_config(
+            _prepare_chat_model(
                 runtime,
+                req,
                 info.get("model", "default"),
             )
         except ValueError as exc:

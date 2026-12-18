@@ -6,7 +6,7 @@ import hmac
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 RunStatus = Literal["running", "cancellation_requested", "completed", "failed", "cancelled"]
@@ -340,6 +340,7 @@ class SessionEvent:
 
 
 class ModelRequestDetails(TypedDict):
+    region: NotRequired[str]
     stream_requested: bool
     stream_effective: bool
     stream_opened: bool

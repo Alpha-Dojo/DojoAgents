@@ -30,6 +30,14 @@ class LLMProviderConfig:
 
 
 @dataclass(frozen=True)
+class ProviderDefaults:
+    max_retries: int = LLMProviderConfig.max_retries
+    strict_selection: bool = False
+    local_context_window: int | None = None
+    input_modalities: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     default: str | None = None
     providers: dict[str, LLMProviderConfig] = field(default_factory=lambda: {})

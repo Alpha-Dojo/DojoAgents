@@ -317,7 +317,8 @@ class DojoStrandsModelBridge(Model):
         invocation_state: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
-        dojo_msgs = strands_to_dojo_messages(messages, system_prompt)
+        provider_messages = getattr(self.llm_provider, "prepare_strands_messages", strands_to_dojo_messages)
+        dojo_msgs = provider_messages(messages, system_prompt)
         dojo_tools = []
         if tool_specs:
             for spec in tool_specs:
@@ -385,7 +386,7 @@ class DojoStrandsModelBridge(Model):
                         requested_tokens=exc.requested_tokens,
                     )
                     if compressed:
-                        dojo_msgs = strands_to_dojo_messages(agent.messages, system_prompt)
+                        dojo_msgs = provider_messages(agent.messages, system_prompt)
                         if self.before_send:
                             await self.before_send()
                         res = await self.llm_provider.chat(
@@ -797,7 +798,9 @@ class AgentLoop:
 
             provider_name = str(getattr(self.llm_provider, "name", type(self.llm_provider).__name__))
             model_id = str(self.config.model or "unconfigured")
-            base_url = str(getattr(self.provider_config, "base_url", None) or getattr(self.llm_provider, "base_url", None) or "")
+            base_url = getattr(self.llm_provider, "cache_base_url", None)
+            if not isinstance(base_url, str):
+                base_url = str(getattr(self.provider_config, "base_url", None) or getattr(self.llm_provider, "base_url", None) or "")
             descriptor = self.harness_descriptor
             context = CacheContext(
                 provider=provider_name,
@@ -1501,7 +1504,7 @@ class AgentLoop:
                         "content": [
                             {
                                 "toolResult": {
-                                    "status": "success",
+                                    "status": "error" if msg.get("status") == "error" else "success",
                                     "toolUseId": msg.get("tool_call_id"),
                                     "name": msg.get("name"),
                                     "content": [{"text": tool_content or ""}],

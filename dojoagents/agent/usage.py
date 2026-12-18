@@ -421,6 +421,10 @@ class MeteredLLMProvider:
         except BaseException as exc:
             cancelled = isinstance(exc, anyio.get_cancelled_exc_class())
             if collector is not None:
+                # A rejected completion can still carry actual billable token counts.
+                failed_usage = getattr(exc, "provider_usage", None)
+                if not isinstance(failed_usage, dict):
+                    failed_usage = None
                 # Cancellation metadata is part of the durable usage ledger.
                 # Shield only this bounded write so the provider operation
                 # itself remains promptly cancellable.
@@ -429,7 +433,7 @@ class MeteredLLMProvider:
                         await collector.record(
                             provider=provider_name,
                             model=model,
-                            metadata=None,
+                            metadata={"usage": failed_usage} if failed_usage else None,
                             messages=messages,
                             content="",
                             status=("cancelled" if cancelled else "failed"),
@@ -448,6 +452,7 @@ class MeteredLLMProvider:
                         model=model,
                         provider=provider_name,
                         started_at=started_at.timestamp(),
+                        usage=failed_usage,
                         request_ms=max(0, int((time.perf_counter() - started) * 1000)),
                         status=("cancelled" if cancelled else "failed"),
                         error_code=type(exc).__name__,
