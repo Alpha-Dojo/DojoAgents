@@ -63,3 +63,24 @@ def validate_bedrock_key(key: str | None) -> None:
 def validate_bedrock_model(model: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?", model):
         raise ValueError("Expected a Bedrock model or inference profile ID")
+
+
+SEARCH_REGIONS = ("us-east-1", "us-east-2", "us-west-2")
+
+
+def search_location(config):
+    regions = config.options.get("model_regions", {})
+    if not isinstance(regions, dict):
+        raise ValueError("Invalid Bedrock model region mapping")
+    if config.model in regions:
+        location = bedrock_location(region=regions[config.model])
+    else:
+        location = bedrock_location(config.base_url, config.options.get("region"))
+    if location[0] not in SEARCH_REGIONS:
+        raise ValueError("Unsupported Bedrock search region")
+    return location
+
+
+def validate_search_profile(model):
+    if not re.fullmatch(r"(us|global)\.(openai\.gpt-5\.(4|6-(terra|sol|luna))|amazon\.ergo-1\.0)", model):
+        raise ValueError("Unsupported Bedrock search inference profile")

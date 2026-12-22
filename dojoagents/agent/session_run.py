@@ -582,6 +582,8 @@ class CanonicalAgentRun:
             source = self.memory_sync_worker.describe(self.request)
         if isinstance(self.memory_sync_worker, MemoryDispatch) and self.memory_sync_worker.config.dispatch == "managed" and not source:
             source = {"owner": "managed", "action": "DISCARD"}
+        search = response.metadata.get("native_search")
+        extra = {"native_search": search} if isinstance(search, dict) and search.get("provider") == "bedrock_search" else {}
         turn = TurnRecord(
             memory_source=source,
             schema_version=2 if source else 1,
@@ -594,7 +596,7 @@ class CanonicalAgentRun:
                 "message": str(self.request.metadata.get("_recovery_original_message") or self.request.message),
                 "context": self.request.context,
             },
-            output={"content": response.content},
+            output={"content": response.content, **extra},
             completion=completion,
             tool_trace=tuple(response.metadata.get("tool_trace") or ()),
         )
@@ -603,6 +605,7 @@ class CanonicalAgentRun:
         committed = await self.coordinator.commit(
             turn,
             terminal_payload={
+                **extra,
                 "model_id": str(response.metadata.get("model_id") or ""),
                 "tool_trace": list(response.metadata.get("tool_trace") or ()),
                 "tool_steps": len(response.metadata.get("tool_trace") or ()),

@@ -70,6 +70,7 @@ from dojoagents.agent.session_attachments import (
     format_session_attachments_block,
 )
 from dojoagents.agent.provider_state import ProviderConversationState
+from dojoagents.config import SEARCH_PROVIDERS
 from dojoagents.config.models import LLMProviderConfig
 
 
@@ -449,6 +450,10 @@ class DojoStrandsModelBridge(Model):
                     else:
                         llm_result = item
                         if invocation_state is not None:
+                            search = (llm_result.metadata or {}).get("native_search")
+                            invocation_state.pop("_dojo_answer_search", None)
+                            if search and not llm_result.tool_calls:
+                                invocation_state["_dojo_answer_search"] = (llm_result.content, search)
                             usage = (llm_result.metadata or {}).get("usage")
                             if isinstance(usage, dict):
                                 invocation_state["_dojo_last_usage"] = dict(usage)
@@ -752,6 +757,12 @@ class AgentLoop:
     ) -> AgentResponse:
         """Run one turn with optional canonical persistence and Harness lifecycle hooks."""
 
+        search_provider = getattr(self.llm_provider, "name", "")
+        using_search = search_provider in SEARCH_PROVIDERS
+        if using_search and request.allow_native_search is not True:
+            raise PermissionError("Native search requires host authorization")
+        if search_provider == "gemini_search" and request.metadata.get("persist_session", True) is not False:
+            raise PermissionError("Gemini search requires a non-persistent session")
         canonical_run = None
         scoped = isinstance(self.memory_sync_worker, MemoryDispatch)
         if scoped and request.metadata.get("_dojo_recovering"):
@@ -789,7 +800,7 @@ class AgentLoop:
 
         cache_plan = None
         cache_collector = None
-        if canonical_run is not None and self.chat_cache is not None:
+        if not using_search and canonical_run is not None and self.chat_cache is not None:
             from dojoagents.chat_cache import (
                 CacheContext,
                 CacheEventCollector,
@@ -1407,6 +1418,9 @@ class AgentLoop:
         invocation_state["_dojo_event_sink"] = event_sink
         invocation_state["_dojo_compression_policy"] = compression_policy
         invocation_state["_dojo_provider_state"] = ProviderConversationState() if isinstance(worker, MemoryDispatch) else self.provider_state
+        if provider_name in SEARCH_PROVIDERS:
+            invocation_state["_dojo_search_enabled"] = True
+            invocation_state["_dojo_provider_state"] = ProviderConversationState()
         invocation_state["_dojo_image_turn"] = image_turn
         invocation_state["_dojo_context_sources"] = tuple(context_sources)
         invocation_state["_dojo_base_context_source_count"] = len(context_sources)
@@ -1577,6 +1591,8 @@ class AgentLoop:
         strands_tools = []
         excluded_tools = IMAGE_TURN_EXCLUDED_TOOLS if image_turn else frozenset()
         for spec in self.tool_executor.registry.all():
+            if provider_name in SEARCH_PROVIDERS and spec.name == "web_search":
+                continue
             if spec.name in excluded_tools:
                 continue
             strands_tools.append(
@@ -2345,6 +2361,20 @@ class AgentLoop:
                     metadata["stopped"] = "iteration_limit"
                     break
 
+        answer_search = invocation_state.get("_dojo_answer_search")
+        if answer_search:
+            original, search = answer_search
+            if original == response_text:
+                metadata["native_search"] = search
+            elif original.strip() == response_text:
+                offset = len(original) - len(original.lstrip())
+                links = []
+                for link in search["citations"]:
+                    adjusted = {"url": link["url"], "title": link["title"]}
+                    if "start" in link and offset <= link["start"] < link["end"] <= offset + len(response_text):
+                        adjusted.update(start=link["start"] - offset, end=link["end"] - offset)
+                    links.append(adjusted)
+                metadata["native_search"] = {**search, "citations": links}
         usage_summary = apply_turn_usage(metadata)
         token_ledger.save()
         if event_sink is not None:
@@ -2354,7 +2384,8 @@ class AgentLoop:
             # outer SSE sink. Emitting done here would close the stream after step 1.
             defer_done = bool(request.metadata.get("pipeline")) or bool(request.metadata.get("defer_run_done"))
             if not defer_done:
-                event_sink.done(model_id=model_id, tool_trace=tool_trace, tool_steps=len(tool_trace))
+                extra = {"native_search": metadata["native_search"]} if provider_name == "bedrock_search" and "native_search" in metadata else {}
+                event_sink.done(model_id=model_id, tool_trace=tool_trace, tool_steps=len(tool_trace), **extra)
         LOGGER.info(
             "AgentLoop.run complete: session_id=%s response_len=%d saw_content_delta=%s tool_steps=%d stopped=%s",
             request.session_id,

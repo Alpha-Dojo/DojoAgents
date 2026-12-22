@@ -26,6 +26,8 @@ class ChatRequest:
     principal: SessionPrincipal | None = None
     context: dict[str, Any] = field(default_factory=dict)
     memory_source: Source | None = None
+    # Trusted host capability. Never populate from user metadata.
+    allow_native_search: bool = False
 
     def __post_init__(self) -> None:
         if self.memory_source is not None and not isinstance(self.memory_source, Source):

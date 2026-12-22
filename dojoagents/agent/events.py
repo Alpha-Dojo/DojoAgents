@@ -88,6 +88,13 @@ class RunCompletedEvent(AgentEvent):
     model_id: str = ""
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
     tool_steps: int = 0
+    native_search: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        if self.native_search is None:
+            payload.pop("native_search")
+        return payload
 
 
 @dataclass
@@ -303,6 +310,7 @@ class AgentEventSink:
         model_id: str,
         tool_trace: list[dict[str, Any]] | None = None,
         tool_steps: int = 0,
+        native_search: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return self._dispatch(
             RunCompletedEvent,
@@ -310,6 +318,7 @@ class AgentEventSink:
             model_id=model_id,
             tool_trace=list(tool_trace or []),
             tool_steps=tool_steps,
+            native_search=native_search,
         )
 
     def error(self, message: str, code: str = "runtime_error") -> dict[str, Any]:

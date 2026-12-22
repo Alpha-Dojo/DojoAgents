@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from dojoagents.config import get_provider_defaults
+from dojoagents.config import SEARCH_PROVIDERS, get_provider_defaults
 from dojoagents.config.models import (
     AgentConfig,
     AgentsConfig,
@@ -53,6 +53,7 @@ _DEFAULT_PROVIDER_AUTHORS: dict[str, str] = {
     "openai": "openai",
     "anthropic": "anthropic",
     "gemini": "google",
+    "gemini_search": "google",
     "deepseek": "deepseek",
     "qwen": "qwen",
     "zhipu": "z-ai",
@@ -302,6 +303,8 @@ def resolve_provider_config(
         raise ValueError(f"Model {model!r} is not configured for provider {provider_name!r}")
     if requested and requested != "default":
         matches = [(name, provider, model) for name, provider in llm.providers.items() for model in provider_model_candidates(provider) if model == requested]
+        if len(matches) > 1 and any(name in SEARCH_PROVIDERS for name, _, _ in matches):
+            raise ValueError("Ambiguous search model. Use provider:model")
         if len(matches) == 1:
             name, provider, model = matches[0]
             return name, _provider_for_model(provider, model)

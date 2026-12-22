@@ -399,6 +399,9 @@ class MeteredLLMProvider:
             )
         )
         metadata = kwargs.get("metadata")
+        if provider_name in ("gemini_search", "bedrock_search") and "_dojo_search_enabled" not in (metadata or {}):
+            # Compression, planning and other auxiliary invocations.
+            kwargs["metadata"] = {**(metadata or {}), "_dojo_search_enabled": False}
         pending = (
             collector.begin_invocation(
                 provider=provider_name,

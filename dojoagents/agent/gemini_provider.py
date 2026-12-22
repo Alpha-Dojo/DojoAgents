@@ -3,18 +3,19 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
-from contextlib import aclosing, suppress
+from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-import anyio
 import httpx
 
 from dojoagents.agent.multimodal import openai_content_to_gemini_parts
+from dojoagents.agent.native_search import google_search_result, search_tools
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.events import emit_stream_delta
 from dojoagents.agent.telemetry import LLMCallEvent, emit
+from dojoagents.agent.provider_stream import bound_search_response, iter_sse_payloads, read_stream_error
 from dojoagents.agent.provider_state import ProviderConversationState
 from dojoagents.agent.providers import ProviderReadTimeout, is_event_stream, log_model_request, model_request_log
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
@@ -118,6 +119,8 @@ def _assistant_parts_from_message(
     native_contents: list[dict[str, Any]] = []
     for tool_call in tool_calls:
         metadata = dict(tool_call.get("metadata") or {})
+        if provider_name == "gemini_search":
+            metadata = {}
         native_content = metadata.get("native_model_content")
         if not native_content and provider_state is not None:
             tool_call_id = str(tool_call.get("id") or "")
@@ -131,13 +134,21 @@ def _assistant_parts_from_message(
         if isinstance(native_content, dict):
             native_contents.append(native_content)
 
+    if provider_name == "gemini_search" and len(native_contents) != len(tool_calls):
+        raise ValueError("Missing Gemini search function history")
     if native_contents:
         first = native_contents[0]
         if all(candidate == first for candidate in native_contents[1:]):
             stored_parts = first.get("parts")
             if isinstance(stored_parts, list):
+                if provider_name == "gemini_search":
+                    expected = [part["functionCall"]["id"] for part in stored_parts if isinstance(part.get("functionCall"), dict)]
+                    if expected != [tc["id"] for tc in tool_calls]:
+                        raise ValueError("Incomplete Gemini search history")
                 return [_replay_part(part) for part in stored_parts if isinstance(part, dict)]
 
+    if provider_name == "gemini_search":
+        raise ValueError("Inconsistent Gemini search history")
     for tool_call in tool_calls:
         function = tool_call.get("function") or {}
         function_call = {
@@ -168,6 +179,7 @@ def _messages_to_gemini_request(
     system_blocks: list[str] = []
     contents: list[dict[str, Any]] = []
     native_call_ids: set[str] = set()
+    assistant_index = 0
 
     for message in messages:
         role = str(message.get("role") or "")
@@ -191,6 +203,9 @@ def _messages_to_gemini_request(
                 model=model,
                 session_id=session_id,
             )
+            if provider_name == "gemini_search" and provider_state and not message.get("tool_calls"):
+                parts = provider_state.hosted_parts(provider_name, model, session_id, assistant_index, message.get("content")) or parts
+            assistant_index += 1
             if parts:
                 contents.append({"role": "model", "parts": parts})
                 native_call_ids = {call["id"] for part in parts if isinstance(call := part.get("functionCall"), dict) and call.get("id")}
@@ -326,6 +341,18 @@ def _merge_stream_payload(
                 target_candidate = {}
                 merged_candidates[idx] = target_candidate
             for key, value in _present_fields(candidate).items():
+                if key == "groundingMetadata" and isinstance(value, dict):
+                    grounding = target_candidate.setdefault(key, {})
+                    for field, data in _present_fields(value).items():
+                        if isinstance(data, list) and isinstance(grounding.get(field), list):
+                            previous = grounding[field]
+                            if data[: len(previous)] == previous:
+                                grounding[field] = data
+                            elif previous[: len(data)] != data:
+                                previous.extend(data)
+                        else:
+                            grounding[field] = data
+                    continue
                 if key != "content":
                     target_candidate[key] = value
                     continue
@@ -351,11 +378,7 @@ def _merge_stream_payload(
                     snapshot_parts = None
                     if allow_snapshots and any("functionCall" in part for part in incoming_parts):
                         # Tool-only snapshots omit earlier text and reasoning parts.
-                        snapshot_parts = (
-                            [part for part in target_parts if "functionCall" in part]
-                            if all("functionCall" in part for part in incoming_parts)
-                            else list(target_parts)
-                        )
+                        snapshot_parts = [part for part in target_parts if "functionCall" in part] if all("functionCall" in part for part in incoming_parts) else list(target_parts)
                     for part_idx, part in enumerate(incoming_parts):
                         if not part:
                             continue
@@ -363,6 +386,12 @@ def _merge_stream_payload(
                         target_part = active_parts.get(slot)
                         if snapshot_parts is not None:
                             target_part = snapshot_parts[part_idx] if part_idx < len(snapshot_parts) else None
+                        hosted = next((key for key in ("toolCall", "toolResponse") if key in part), None)
+                        if hosted:
+                            native_id = part[hosted].get("id")
+                            target_part = next((p for p in target_parts if native_id and p.get(hosted, {}).get("id") == native_id), None)
+                        elif target_part and ("toolCall" in target_part or "toolResponse" in target_part):
+                            target_part = None
                         incoming_call = part.get("functionCall")
                         if isinstance(incoming_call, dict):
                             # Chunk-local part positions can be reused for successive parallel calls.
@@ -399,9 +428,11 @@ def _merge_stream_payload(
                                 target_part = None
                         # A chunk-local position can switch from thinking to text (or to a tool).
                         # Start a native part so flags and signatures stay with their original content.
-                        if target_part is None or (
-                            isinstance(text, str) and ("functionCall" in target_part or is_thought != bool(target_part.get("thought")))
-                        ) or ("functionCall" in part and "text" in target_part):
+                        if (
+                            target_part is None
+                            or (isinstance(text, str) and ("functionCall" in target_part or is_thought != bool(target_part.get("thought"))))
+                            or ("functionCall" in part and "text" in target_part)
+                        ):
                             target_part = {}
                             target_parts.append(target_part)
                         active_parts[slot] = target_part
@@ -412,7 +443,7 @@ def _merge_stream_payload(
                                 if merged_text is not None:
                                     target_part["text"] = merged_text
                                     if idx == 0 and len(merged_text) > len(previous):
-                                        deltas.append((is_thought, merged_text[len(previous):]))
+                                        deltas.append((is_thought, merged_text[len(previous) :]))
                                 continue
                             if part_key == "functionCall" and isinstance(part_value, dict):
                                 target_fc = target_part.setdefault("functionCall", {})
@@ -437,57 +468,6 @@ def _merge_stream_payload(
             continue
         aggregate[top_key] = top_value
     return deltas
-
-
-async def _read_stream_error(response: httpx.Response) -> str:
-    if response.is_stream_consumed:
-        with suppress(httpx.ResponseNotRead):
-            return response.content[:_STREAM_ERROR_MAX_BYTES].decode("utf-8", errors="replace")
-        return ""
-    # Skip encoded errors to keep the diagnostic read bounded before decompression.
-    if response.headers.get("content-encoding", "identity").lower() != "identity":
-        return ""
-    prefix = bytearray()
-    with anyio.move_on_after(_STREAM_ERROR_TIMEOUT), suppress(httpx.RequestError, httpx.StreamError):
-        async with aclosing(response.aiter_raw()) as chunks:
-            async for chunk in chunks:
-                prefix.extend(chunk[: _STREAM_ERROR_MAX_BYTES - len(prefix)])
-                if len(prefix) == _STREAM_ERROR_MAX_BYTES:
-                    break
-    return prefix.decode("utf-8", errors="replace")
-
-
-async def _iter_sse_payloads(response: Any) -> AsyncIterator[dict[str, Any] | None]:
-    data_lines: list[str] = []
-    async for raw_line in response.aiter_lines():
-        line = raw_line.strip()
-        if not line:
-            if not data_lines:
-                continue
-            payload_text = "\n".join(data_lines).strip()
-            data_lines = []
-            if payload_text == "[DONE]":
-                yield None
-                return
-            if not payload_text:
-                continue
-            parsed = json.loads(payload_text)
-            if isinstance(parsed, dict):
-                yield parsed
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-
-    if data_lines:
-        payload_text = "\n".join(data_lines).strip()
-        if payload_text == "[DONE]":
-            yield None
-        elif payload_text:
-            parsed = json.loads(payload_text)
-            if isinstance(parsed, dict):
-                yield parsed
 
 
 async def _emit_stream_deltas(
@@ -519,6 +499,10 @@ def _parse_response_payload(
     provider_state: ProviderConversationState | None,
     session_id: str,
     model: str,
+    provider_name: str = "gemini",
+    search_enabled: bool = False,
+    declared_names: set[str] | None = None,
+    assistant_index: int = 0,
 ) -> LLMResult:
     candidates = payload.get("candidates")
     candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
@@ -546,6 +530,11 @@ def _parse_response_payload(
         if function_call.get("willContinue") is True:
             raise ValueError("Gemini returned an incomplete tool call")
         tool_call_id = str(function_call.get("id") or f"gemini-call-{idx + 1}")
+        if provider_name == "gemini_search":
+            if candidate.get("finishReason") != "STOP" or function_call.get("name") not in (declared_names or set()):
+                raise ValueError("Invalid Gemini search function")
+            if not isinstance(function_call.get("id"), str) or not function_call["id"] or any(tc.id == tool_call_id for tc in tool_calls):
+                raise ValueError("Missing or duplicate Gemini call id")
         arguments = function_call.get("args")
         if isinstance(arguments, dict):
             args_dict = dict(arguments)
@@ -564,12 +553,14 @@ def _parse_response_payload(
         else:
             raise ValueError("Gemini returned invalid tool arguments")
         metadata = {
-            "provider": "gemini",
+            "provider": provider_name,
             "native_state_key": tool_call_id,
             "native_model_content": dict(content_dict),
             "raw_function_call": dict(function_call),
         }
-        thought_signature = _thought_signature(function_call)
+        if provider_name == "gemini_search":
+            metadata = {"provider": provider_name, "native_state_key": tool_call_id}
+        thought_signature = _thought_signature(function_call) if provider_name != "gemini_search" else None
         if thought_signature is not None:
             metadata["thought_signature"] = thought_signature
         call = ToolCall(
@@ -582,7 +573,7 @@ def _parse_response_payload(
     if provider_state is not None:
         for call in tool_calls:
             provider_state.record_tool_call(
-                provider="gemini",
+                provider=provider_name,
                 model=model,
                 session_id=session_id,
                 tool_call_id=call.id,
@@ -594,9 +585,13 @@ def _parse_response_payload(
     result_text = "".join(text for thought, text in text_parts if not thought)
 
     result_metadata: dict[str, Any] = {
-        "provider": "gemini",
+        "provider": provider_name,
         "reasoning_content": "".join(text for thought, text in text_parts if thought),
     }
+    if search_enabled:
+        result_metadata["native_search"] = google_search_result(candidate, parts_list)
+        if provider_state and not tool_calls and any("toolCall" in part or "toolResponse" in part for part in parts_list):
+            provider_state.remember_hosted_turn(provider_name, model, session_id, assistant_index, result_text, parts_list)
     usage = _extract_usage(payload)
     if usage is not None:
         result_metadata["usage"] = usage
@@ -637,13 +632,24 @@ class GeminiNativeProvider:
         metadata: dict | None = None,
         stream_callback: Callable[[str], None] | None = None,
     ) -> LLMResult:
+        search_enabled = False
+        if self.name == "gemini_search":
+            if not self.api_key:
+                raise ValueError("Gemini search requires an API key")
+            search_enabled, tools = search_tools(tools, metadata)
+            if not model.startswith("gemini-") or not all(c.isalnum() or c in "-._" for c in model):
+                raise ValueError("Invalid Gemini search model")
+            if search_enabled and tools and not model.startswith(("gemini-3.", "gemini-3-", "gemini-4.", "gemini-4-", "gemini-helium")):
+                raise ValueError("Unsupported Gemini mixed tools model")
         if not self.api_key:
             return LLMResult(
                 content=("Gemini provider is configured without an API key. " "Set the configured api_key_env before making live calls."),
                 metadata={"provider": self.name, "live": False},
             )
 
-        invocation_state = metadata or {}
+        invocation_state = metadata if metadata is not None else {}
+        if self.name == "gemini_search" and "_dojo_provider_state" not in invocation_state:
+            invocation_state["_dojo_provider_state"] = ProviderConversationState()
         session_id = str(invocation_state.get("session_id") or "")
         provider_state = invocation_state.get("_dojo_provider_state")
         if not isinstance(provider_state, ProviderConversationState):
@@ -656,20 +662,32 @@ class GeminiNativeProvider:
             provider_state=provider_state,
             provider_name=self.name,
         )
+        if search_enabled:
+            declarations = body.setdefault("tools", [])
+            if declarations:
+                body["toolConfig"] = {"includeServerSideToolInvocations": True, "functionCallingConfig": {"mode": "VALIDATED"}}
+            declarations.append({"googleSearch": {}})
+        parse_options = {
+            "provider_name": self.name,
+            "search_enabled": search_enabled,
+            "declared_names": {t["name"] for t in tools} if search_enabled else None,
+            "assistant_index": sum(m.get("role") == "assistant" for m in messages) if search_enabled else 0,
+        }
         event_sink = invocation_state.get("_dojo_event_sink")
         use_stream = stream and self._stream_format is not None
 
         started_at = time.time()
-        with model_request_log(
-            self.name, model, metadata, requested=stream, effective=use_stream, tool_count=len(tools), max_attempts=1
-        ) as (context, started):
+        with model_request_log(self.name, model, metadata, requested=stream, effective=use_stream, tool_count=len(tools), max_attempts=1) as (context, started):
             stream_error = ""
             try:
                 headers = httpx.Headers(self.extra_headers)
                 headers["x-goog-api-key"] = self.api_key
-                if use_stream:
+                client_options = {}
+                if self.name == "gemini_search":
+                    client_options = {"event_hooks": {"response": [bound_search_response]}, "trust_env": False}
+                if use_stream or client_options:
                     headers.setdefault("accept-encoding", "identity")
-                async with httpx.AsyncClient(timeout=120.0, headers=headers) as client:
+                async with httpx.AsyncClient(timeout=120.0, headers=headers, **client_options) as client:
                     context["attempt"] = 1
                     log_model_request("llm_request_attempt", context)
                     if use_stream:
@@ -689,12 +707,12 @@ class GeminiNativeProvider:
                         async with client.stream("POST", stream_url, params={"alt": "sse"}, json=body) as response:
                             context["http_status"] = response.status_code
                             if response.status_code >= 400:
-                                stream_error = await _read_stream_error(response)
+                                stream_error = await read_stream_error(response, _STREAM_ERROR_MAX_BYTES, _STREAM_ERROR_TIMEOUT)
                             response.raise_for_status()
                             if not is_event_stream(response):
                                 raise ValueError("stream_invalid_content_type")
                             log_model_request("llm_request_response", context)
-                            async for payload in _iter_sse_payloads(response):
+                            async for payload in iter_sse_payloads(response):
                                 context["stream_opened"] = True
                                 if payload is None:
                                     stream_done = True
@@ -780,6 +798,7 @@ class GeminiNativeProvider:
                             provider_state=provider_state,
                             session_id=session_id,
                             model=model,
+                            **parse_options,
                         )
                         if reasoning_started:
                             if event_sink is not None:
@@ -820,9 +839,7 @@ class GeminiNativeProvider:
                 with suppress(httpx.ResponseNotRead, ValueError):
                     max_context, requested = parse_context_length_error(stream_error if use_stream else exc.response.text)
                     if max_context is not None or requested is not None:
-                        raise ContextLengthExceededError(
-                            "Gemini API context length exceeded", max_context=max_context, requested_tokens=requested
-                        ) from None
+                        raise ContextLengthExceededError("Gemini API context length exceeded", max_context=max_context, requested_tokens=requested) from None
                 error = GeminiHTTPError(exc.response.status_code)
                 LOGGER.warning("%s", error)
                 raise error from None
@@ -842,6 +859,7 @@ class GeminiNativeProvider:
                     provider_state=provider_state,
                     session_id=session_id,
                     model=model,
+                    **parse_options,
                 )
                 LOGGER.info(
                     "GeminiNativeProvider non-stream response complete: model=%s session_id=%s content_len=%d tool_calls=%d reasoning_len=%d usage_available=%s",
@@ -866,3 +884,14 @@ class GeminiNativeProvider:
             )
         )
         return result
+
+
+class GeminiSearchProvider(GeminiNativeProvider):
+    """Use one private metadata dict per conversation to replay signed native parts."""
+
+    name = "gemini_search"
+
+    def __init__(self, **kwargs):
+        if (kwargs.get("base_url") or _DEFAULT_GEMINI_BASE_URL).rstrip("/") != _DEFAULT_GEMINI_BASE_URL or kwargs.get("extra_headers"):
+            raise ValueError("Gemini search requires the official endpoint and no custom headers")
+        super().__init__(**kwargs)

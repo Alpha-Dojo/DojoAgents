@@ -1013,3 +1013,94 @@ async def test_local_model_policy_reaches_canonical_turn_and_context(tmp_path, m
         assert (snapshot.model_context_window, snapshot.context_window_tokens, snapshot.compression_threshold_ratio) == (128000, 64000, 0.7)
     finally:
         await service.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["bedrock_search", "gemini_search"])
+async def test_native_search_host_policy_and_final_citations(tmp_path, name):
+    service = await _service(tmp_path)
+    principal = SessionPrincipal("alice")
+    info = {"provider": name, "observed": True, "enabled": True, "citations": [{"title": "news", "url": "https://example.org"}]}
+    provider = StaticLLMProvider([LLMResult("hello", metadata={"native_search": info})])
+    provider.name = name
+    loop = _loop(provider, service)
+    request = ChatRequest("hi", session_id="s1", principal=principal)
+    with pytest.raises(PermissionError):
+        await loop.run(request)
+    request = replace(request, allow_native_search=True)
+    if name == "gemini_search":
+        with pytest.raises(PermissionError):
+            await loop.run(request)
+        request = replace(request, metadata={"persist_session": False})
+    sink = AgentEventSink(run_id="run-search", session_id="s1")
+    response = await loop.run(request, event_sink=sink)
+    assert response.metadata["native_search"] == info
+    done = [event for event in sink.events if event["type"] == "done"]
+    assert len(done) == 1
+    if name == "bedrock_search":
+        assert done[0]["native_search"] == info
+        turns = await service.turns(principal, "s1", TurnQuery())
+        assert turns.items[0].output["native_search"] == info
+    else:
+        assert "native_search" not in done[0]
+        assert not (await service.list_sessions(principal, SessionListQuery())).items
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["gemini_search", "bedrock_search"])
+async def test_hosted_search_with_real_agent_tool_roundtrip(name, tmp_path, monkeypatch):
+    import httpx
+    from dojoagents.agent.provider_factory import build_llm_provider
+    from dojoagents.config.models import LLMProviderConfig
+
+    model = "gemini-3.8-flash" if name == "gemini_search" else "global.openai.gpt-5.6-terra"
+    provider = build_llm_provider(name, LLMProviderConfig(model=model, api_key="fake", max_retries=0))
+    loop = _loop(provider, await _service(tmp_path))
+    loop.config = replace(loop.config, model=model)
+    loop.model_context_registry.resolve = AsyncMock(return_value=128000)
+    requests = []
+    calls = []
+
+    async def price(args):
+        calls.append(args)
+        return "42"
+
+    loop.tool_executor.registry.register(ToolSpec("price", "Read price", {"type": "object"}, price))
+    loop.tool_executor.registry.register(ToolSpec("web_search", "Local search", {"type": "object"}, price))
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        if name == "gemini_search":
+            parts = [{"toolCall": {"id": "search"}}, {"toolResponse": {"id": "search"}}, {"functionCall": {"id": "call1", "name": "price", "args": {}}, "thoughtSignature": "sig"}]
+            event = {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": parts if len(requests) == 1 else [{"text": "answer"}]},
+                        "finishReason": "STOP",
+                        "groundingMetadata": {"webSearchQueries": ["query"]},
+                    }
+                ]
+            }
+        else:
+            output = (
+                [{"type": "web_search_call", "id": "ws"}, {"type": "function_call", "name": "price", "arguments": "{}", "call_id": "call1"}]
+                if len(requests) == 1
+                else [{"type": "web_search_call", "id": "ws2"}, {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}]
+            )
+            event = {"type": "response.completed", "response": {"status": "completed", "output": output}}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="data: " + json.dumps(event) + "\n\n")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    response = await loop.run(
+        ChatRequest("hi", session_id="s1", principal=SessionPrincipal("alice"), allow_native_search=True, metadata={"persist_session": name == "bedrock_search"})
+    )
+    assert calls == [{}]
+    assert len(requests) == 2
+    assert response.content == "answer"
+    assert response.metadata["native_search"]["observed"]
+    assert '"name": "web_search"' not in json.dumps(requests[0]["tools"])
+    if name == "gemini_search":
+        assert "sig" in str(requests[1]["contents"])
+    else:
+        assert requests[1]["input"][-1]["call_id"] == "call1"
