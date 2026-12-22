@@ -81,6 +81,7 @@ def search_location(config):
     return location
 
 
-def validate_search_profile(model):
-    if not re.fullmatch(r"(us|global)\.(openai\.gpt-5\.(4|6-(terra|sol|luna))|amazon\.ergo-1\.0)", model):
-        raise ValueError("Unsupported Bedrock search inference profile")
+def validate_search_profile(model: str) -> None:
+    """Validate Runtime profile syntax only. Model availability is determined by AWS."""
+    if not isinstance(model, str) or not re.fullmatch(r"(?:us|global)\.[a-z0-9][a-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?", model):
+        raise ValueError("Expected a Bedrock search profile: us.<provider>.<model> or global.<provider>.<model>")

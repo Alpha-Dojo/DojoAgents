@@ -10,6 +10,7 @@ from dojoagents.agent.provider_factory import build_llm_provider
 from dojoagents.agent.provider_state import ProviderConversationState
 from dojoagents.agent.providers import ProviderReadTimeout
 from dojoagents.agent.usage import MeteredLLMProvider
+from dojoagents.config.bedrock import validate_search_profile
 from dojoagents.config.loader import _parse_llm_config, resolve_provider_config
 
 AWS = "bedrock_search"
@@ -311,3 +312,26 @@ async def test_missing_key(name, wire):
     with pytest.raises(ValueError):
         await provider(name, api_key=None).chat(MESSAGES, TOOLS, model=MODELS[name])
     assert not wire[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prefix", ["us", "global"])
+@pytest.mark.parametrize("base_id", ["openai.gpt-6-luna", "amazon.ergo-1.0", "vendor.future-model-99.2:0"])
+async def test_bedrock_search_preserves_profile(prefix, base_id, wire):
+    model = f"{prefix}.{base_id}"
+    requests, replies = wire
+    replies.append(httpx.Response(200, json=aws(HOSTED, answer([ANN]))))
+    result = await provider(AWS, model=model).chat(MESSAGES, [], model=model)
+    request, body = requests[0]
+    assert request.url.path == "/openai/v1/responses"
+    assert body["model"] == model and body["tools"][0]["type"] == "web_search"
+    assert result.metadata["native_search"]["observed"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai.gpt-6-luna", "us.model", "global..model", "us.vendor.", "eu.openai.gpt-6-sol", "us.vendor.name/path", "us.vendor.id?arg", "us.vendor.id:bad"],
+)
+def test_reject_invalid_bedrock_search_profiles(model):
+    with pytest.raises(ValueError, match="Expected a Bedrock search profile"):
+        validate_search_profile(model)
