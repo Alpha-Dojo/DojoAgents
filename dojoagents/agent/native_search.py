@@ -69,3 +69,38 @@ def google_search_result(candidate, parts):
     if isinstance(suggestions, str) and suggestions:
         result["search_suggestions"] = suggestions
     return result
+
+
+class SearchUsage:
+    """Count explicit hosted operations once, without persisting call IDs or grounding data."""
+
+    def __init__(self, context: dict, enabled: bool, *, external: bool | None = None):
+        self.ids: set[str] = set()
+        self.summary = {"enabled": enabled, "observed": None, "search_call_count": None, "citation_count": None}
+        if external is not None:
+            self.summary["external_web_access"] = external
+        context["native_search"] = self.summary
+
+    def observe(self, call_id=None):
+        if self.summary["enabled"]:
+            self.summary["observed"] = True
+            if isinstance(call_id, str) and call_id:
+                self.ids.add(call_id)
+                self.summary["search_call_count"] = len(self.ids)
+
+    def bedrock_items(self, items):
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "web_search_call":
+                self.observe(item.get("id"))
+
+    def gemini_parts(self, parts):
+        for part in parts:
+            call = part.get("toolCall")
+            if isinstance(call, dict) and call.get("toolType") in ("GOOGLE_SEARCH", "GOOGLE_SEARCH_WEB"):
+                self.observe(call.get("id"))
+
+    def finish(self, metadata):
+        info = metadata.get("native_search")
+        if info:
+            self.summary["observed"] = bool(self.summary["observed"] or info["observed"])
+            self.summary["citation_count"] = len(info["citations"])

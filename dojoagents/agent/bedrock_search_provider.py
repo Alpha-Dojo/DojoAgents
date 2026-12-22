@@ -1,16 +1,17 @@
 """Bedrock Runtime Responses with AWS-hosted web search."""
 
 import json
+import re
 import time
 
 import httpx
 
-from dojoagents.agent.bedrock_responses import ResponseStream, input_items, parse_response
+from dojoagents.agent.bedrock_responses import ResponseStream, input_items, parse_response, response_usage
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
 from dojoagents.agent.events import emit_stream_delta
-from dojoagents.agent.provider_stream import bound_search_response, iter_sse_payloads, read_stream_error
+from dojoagents.agent.provider_stream import bound_search_response, iter_sse_payloads, mark_model_chunk, read_stream_error
 from dojoagents.agent.provider_state import ProviderConversationState
-from dojoagents.agent.native_search import search_tools
+from dojoagents.agent.native_search import SearchUsage, search_tools
 from dojoagents.agent.providers import ProviderReadTimeout, is_event_stream, model_request_log, log_model_request
 from dojoagents.agent.telemetry import LLMCallEvent, emit
 from dojoagents.config.bedrock import search_location, validate_bedrock_key, validate_search_profile
@@ -75,6 +76,7 @@ class BedrockSearchProvider:
             ctx,
             started,
         ):
+            search = SearchUsage(ctx, enabled, external=self.external)
             ctx.update(region=self.region, attempt=1, operation="Responses")
             log_model_request("llm_request_attempt", ctx)
             try:
@@ -86,11 +88,15 @@ class BedrockSearchProvider:
                 ) as client:
                     async with client.stream("POST", self.base_url + "/openai/v1/responses", json=body) as response:
                         ctx["http_status"] = response.status_code
+                        request_id = response.headers.get("x-amzn-requestid", "")
+                        if re.fullmatch(r"[a-zA-Z0-9-]{1,128}", request_id) and key not in request_id:
+                            ctx["aws_request_id"] = request_id
                         if not response.is_success:
                             limit, requested = parse_context_length_error(await read_stream_error(response))
                             if response.status_code == 400 and (limit or requested):
                                 raise ContextLengthExceededError("Bedrock context exceeded", max_context=limit, requested_tokens=requested)
                             raise RuntimeError(f"Bedrock Responses HTTP {response.status_code}")
+                        log_model_request("llm_request_response", ctx)
                         if stream:
                             if not is_event_stream(response):
                                 raise ValueError("Expected Bedrock event stream")
@@ -99,12 +105,26 @@ class BedrockSearchProvider:
                             async for event in iter_sse_payloads(response):
                                 if event is None:
                                     break
+                                kind = event.get("type", "")
+                                if event.get("response"):
+                                    if usage := response_usage(event["response"]):
+                                        ctx["_received_usage"] = usage
+                                    search.bedrock_items(event["response"].get("output") or [])
+                                if kind.startswith("response.web_search_call."):
+                                    search.observe(event.get("item_id"))
+                                if kind in ("response.output_item.added", "response.output_item.done"):
+                                    search.bedrock_items([event.get("item")])
+                                if event.get("delta") and kind in (
+                                    "response.output_text.delta",
+                                    "response.reasoning_summary_text.delta",
+                                    "response.reasoning_text.delta",
+                                    "response.function_call_arguments.delta",
+                                    "response.refusal.delta",
+                                ):
+                                    mark_model_chunk(ctx, started, content=kind == "response.output_text.delta")
                                 delta = collector.feed(event)
-                                if delta:
-                                    if ctx["ttfc_ms"] is None:
-                                        ctx["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
-                                    if stream_callback:
-                                        await emit_stream_delta(stream_callback, delta)
+                                if delta and stream_callback:
+                                    await emit_stream_delta(stream_callback, delta)
                                 if collector.completed:
                                     break
                             if not collector.completed:
@@ -113,7 +133,10 @@ class BedrockSearchProvider:
                         else:
                             await response.aread()
                             payload = response.json()
+                            ctx["_received_usage"] = response_usage(payload)
+                            search.bedrock_items(payload.get("output") or [])
                 result = parse_response(payload, {t["name"] for t in functions}, enabled, state, model, session_id, collector.text if stream else "")
+                search.finish(result.metadata)
                 if stream and not collector.text and result.content and stream_callback:
                     await emit_stream_delta(stream_callback, result.content)
             except httpx.ReadTimeout:
@@ -129,6 +152,9 @@ class BedrockSearchProvider:
                 started_at=start,
                 request_ms=int((time.perf_counter() - started) * 1000),
                 ttfc_ms=ctx["ttfc_ms"],
+                ttft_ms=ctx.get("ttft_ms"),
+                decode_ms=ctx.get("decode_ms"),
+                native_search=ctx.get("native_search"),
                 usage=result.metadata.get("usage"),
             )
         )

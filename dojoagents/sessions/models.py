@@ -339,7 +339,21 @@ class SessionEvent:
         _utc(self.created_at, "created_at")
 
 
+class NativeSearchUsage(TypedDict):
+    enabled: bool
+    observed: bool | None
+    search_call_count: int | None
+    citation_count: int | None
+    external_web_access: NotRequired[bool]
+
+
 class ModelRequestDetails(TypedDict):
+    native_search: NotRequired[NativeSearchUsage]
+    attempt: NotRequired[int]
+    http_status: NotRequired[int]
+    error_code: NotRequired[str]
+    ttft_ms: NotRequired[int]
+    decode_ms: NotRequired[int]
     region: NotRequired[str]
     stream_requested: bool
     stream_effective: bool

@@ -78,6 +78,7 @@ class LLMCallEvent:
     status: str = "succeeded"
     error_code: str | None = None
     invocation_id: str = ""
+    native_search: Mapping[str, int | bool | None] | None = None
 
 
 @dataclass(frozen=True)

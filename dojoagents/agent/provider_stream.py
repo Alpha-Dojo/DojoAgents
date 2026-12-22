@@ -1,6 +1,7 @@
 """Shared SSE framing and bounded reads for native API adapters."""
 
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing, suppress
 from typing import Any
@@ -69,3 +70,12 @@ async def iter_sse_payloads(response: Any) -> AsyncIterator[dict[str, Any] | Non
             parsed = json.loads(payload_text)
             if isinstance(parsed, dict):
                 yield parsed
+
+
+def mark_model_chunk(context: dict, started: float, *, content: bool = False) -> None:
+    """Observe model output, excluding SSE control frames, usage and search progress."""
+    now = max(0, int((time.perf_counter() - started) * 1000))
+    first = context.setdefault("ttft_ms", now)
+    context["decode_ms"] = now - first
+    if content and context.get("ttfc_ms") is None:
+        context["ttfc_ms"] = now

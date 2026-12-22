@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import anyio
 from urllib.parse import urlsplit, urlunsplit
@@ -71,6 +71,11 @@ def model_request_log(provider: str, model: str, metadata: dict | None, *, reque
     try:
         yield context, started
     except BaseException as exc:
+        received = context.pop("_received_usage", None)
+        if received is not None:
+            # Direct clients use the same failure contract as Bedrock Converse.
+            with suppress(AttributeError, TypeError):
+                exc.provider_usage = received
         context["error_type"] = type(exc).__name__
         outcome = "cancelled" if isinstance(exc, anyio.get_cancelled_exc_class()) else "failed"
         raise
@@ -78,6 +83,7 @@ def model_request_log(provider: str, model: str, metadata: dict | None, *, reque
         # Raw receipts may return a non-success HTTP status without raising.
         outcome = "failed" if (context.get("http_status") or 0) >= 400 else "succeeded"
     finally:
+        context.pop("_received_usage", None)
         if pending is not None:
             pending.model_request = {
                 "stream_requested": requested,
@@ -86,8 +92,11 @@ def model_request_log(provider: str, model: str, metadata: dict | None, *, reque
                 "declared_tool_count": tool_count,
                 "ttfc_ms": context["ttfc_ms"],
             }
-            if context.get("region"):
-                pending.model_request["region"] = context["region"]
+            for key in ("region", "attempt", "http_status", "ttft_ms", "decode_ms", "native_search"):
+                if context.get(key) is not None:
+                    pending.model_request[key] = context[key]
+            if outcome != "succeeded" and context.get("error_type"):
+                pending.model_request["error_code"] = context["error_type"][:128]
         log_model_request(
             "llm_request_end",
             context,
@@ -200,7 +209,7 @@ async def _iter_sse_lines(chunks):
         # A CR at the end of a chunk already ended the line. Skip its paired LF.
         start = 1 if trailing_cr and chunk.startswith(b"\n") else 0
         for end in _SSE_LINE_END.finditer(chunk, start):
-            pending.extend(chunk[start:end.start()])
+            pending.extend(chunk[start : end.start()])
             try:
                 line = pending.decode("utf-8-sig" if first_line else "utf-8")
             except UnicodeDecodeError:
@@ -789,9 +798,10 @@ class OpenAICompatibleProvider:
         actual_model = self._model_name(model)
 
         try:
-            with model_request_log(
-                self.name, actual_model, metadata, requested=stream, effective=stream, tool_count=len(tools), max_attempts=self.max_retries + 1
-            ) as (request_context, call_started):
+            with model_request_log(self.name, actual_model, metadata, requested=stream, effective=stream, tool_count=len(tools), max_attempts=self.max_retries + 1) as (
+                request_context,
+                call_started,
+            ):
                 request_started = time.perf_counter()
                 request_started_wall = time.time()
                 try:
@@ -864,6 +874,7 @@ class OpenAICompatibleProvider:
                         chunk_usage = getattr(chunk, "usage", None)
                         if chunk_usage is not None:
                             stream_usage = self._usage_dict(chunk_usage)
+                            request_context["_received_usage"] = stream_usage
                         if not chunk.choices:
                             continue
                         last_chunk_at = time.perf_counter()
@@ -964,6 +975,7 @@ class OpenAICompatibleProvider:
                         timing["decode_ms"] = int((last_chunk_at - first_chunk_at) * 1000)
                     # Framework-neutral telemetry event; the host decides how to persist
                     # it. run_id comes from the run-scoped context (see telemetry.py).
+                    request_context.update({key: timing[key] for key in ("ttft_ms", "decode_ms") if key in timing})
                     emit(
                         LLMCallEvent(
                             run_id=current_run_id(),
@@ -1034,9 +1046,7 @@ class OpenAICompatibleProvider:
                 if isinstance(exc, APIStatusError):
                     raise type(exc)(f"Model provider request failed (HTTP {exc.status_code})", response=exc.response, body=None) from None
                 if isinstance(exc, ContextLengthExceededError):
-                    raise ContextLengthExceededError(
-                        "Model provider context length exceeded", max_context=exc.max_context, requested_tokens=exc.requested_tokens
-                    ) from None
+                    raise ContextLengthExceededError("Model provider context length exceeded", max_context=exc.max_context, requested_tokens=exc.requested_tokens) from None
                 if isinstance(exc, httpx.RequestError):
                     raise type(exc)("Model provider request failed") from None
                 raise RuntimeError("Model provider request failed") from None

@@ -428,6 +428,7 @@ class MeteredLLMProvider:
                 failed_usage = getattr(exc, "provider_usage", None)
                 if not isinstance(failed_usage, dict):
                     failed_usage = None
+                details = getattr(pending, "model_request", None) or {}
                 # Cancellation metadata is part of the durable usage ledger.
                 # Shield only this bounded write so the provider operation
                 # itself remains promptly cancellable.
@@ -456,6 +457,10 @@ class MeteredLLMProvider:
                         provider=provider_name,
                         started_at=started_at.timestamp(),
                         usage=failed_usage,
+                        native_search=details.get("native_search"),
+                        ttft_ms=details.get("ttft_ms"),
+                        ttfc_ms=details.get("ttfc_ms"),
+                        decode_ms=details.get("decode_ms"),
                         request_ms=max(0, int((time.perf_counter() - started) * 1000)),
                         status=("cancelled" if cancelled else "failed"),
                         error_code=type(exc).__name__,

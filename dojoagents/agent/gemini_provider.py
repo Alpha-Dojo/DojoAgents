@@ -11,11 +11,11 @@ from urllib.parse import urlsplit
 import httpx
 
 from dojoagents.agent.multimodal import openai_content_to_gemini_parts
-from dojoagents.agent.native_search import google_search_result, search_tools
+from dojoagents.agent.native_search import SearchUsage, google_search_result, search_tools
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.events import emit_stream_delta
 from dojoagents.agent.telemetry import LLMCallEvent, emit
-from dojoagents.agent.provider_stream import bound_search_response, iter_sse_payloads, read_stream_error
+from dojoagents.agent.provider_stream import bound_search_response, iter_sse_payloads, mark_model_chunk, read_stream_error
 from dojoagents.agent.provider_state import ProviderConversationState
 from dojoagents.agent.providers import ProviderReadTimeout, is_event_stream, log_model_request, model_request_log
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
@@ -677,7 +677,11 @@ class GeminiNativeProvider:
         use_stream = stream and self._stream_format is not None
 
         started_at = time.time()
-        with model_request_log(self.name, model, metadata, requested=stream, effective=use_stream, tool_count=len(tools), max_attempts=1) as (context, started):
+        with model_request_log(self.name, model, metadata, requested=stream, effective=use_stream, tool_count=len(tools) + int(search_enabled), max_attempts=1) as (
+            context,
+            started,
+        ):
+            search = SearchUsage(context, search_enabled) if self.name == "gemini_search" else None
             stream_error = ""
             try:
                 headers = httpx.Headers(self.extra_headers)
@@ -717,6 +721,8 @@ class GeminiNativeProvider:
                                 if payload is None:
                                     stream_done = True
                                     break
+                                if usage := _extract_usage(payload):
+                                    context["_received_usage"] = usage
                                 if "error" in payload:
                                     raise RuntimeError("Gemini returned an error in the stream")
                                 chunk_count += 1
@@ -724,8 +730,10 @@ class GeminiNativeProvider:
                                 deltas = _merge_stream_payload(aggregate_payload, payload, active_parts, allow_snapshots=allow_snapshots)
                                 new_text = sum(len(text) for thought, text in deltas if not thought)
                                 new_reasoning = sum(len(text) for thought, text in deltas if thought)
-                                if context["ttfc_ms"] is None and new_text:
-                                    context["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
+                                if search:
+                                    search.gemini_parts(parts)
+                                if new_text or new_reasoning or any(part.get("functionCall") for part in parts):
+                                    mark_model_chunk(context, started, content=bool(new_text))
                                 chunk_function_calls = sum(1 for part in parts if isinstance(part.get("functionCall"), dict))
                                 if chunk_function_calls:
                                     function_call_chunks += 1
@@ -854,6 +862,9 @@ class GeminiNativeProvider:
                 payload = response.json()
                 if not isinstance(payload, dict):
                     raise RuntimeError("Gemini returned a non-object response")
+                context["_received_usage"] = _extract_usage(payload)
+                if search:
+                    search.gemini_parts(_iter_candidate_parts(payload))
                 result = _parse_response_payload(
                     payload,
                     provider_state=provider_state,
@@ -871,6 +882,9 @@ class GeminiNativeProvider:
                     "usage" in result.metadata,
                 )
 
+            if search:
+                search.finish(result.metadata)
+
         emit(
             LLMCallEvent(
                 run_id=context["run_id"],
@@ -880,6 +894,9 @@ class GeminiNativeProvider:
                 started_at=started_at,
                 request_ms=int((time.perf_counter() - started) * 1000),
                 ttfc_ms=context["ttfc_ms"],
+                ttft_ms=context.get("ttft_ms"),
+                decode_ms=context.get("decode_ms"),
+                native_search=context.get("native_search"),
                 usage=result.metadata.get("usage"),
             )
         )

@@ -49,6 +49,23 @@ def input_items(messages, state, model, session_id):
     return items
 
 
+def response_usage(payload):
+    """Extract billable tokens before validating the output or executing tools."""
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    prompt, completion = usage.get("input_tokens"), usage.get("output_tokens")
+    if type(prompt) is not int or type(completion) is not int or min(prompt, completion) < 0:
+        return None
+    result = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": usage.get("total_tokens", prompt + completion)}
+    for source, key, target in (("input_tokens_details", "cached_tokens", "cache_read_tokens"), ("output_tokens_details", "reasoning_tokens", "reasoning_tokens")):
+        details = usage.get(source)
+        result[target] = details[key] if isinstance(details, dict) and type(details.get(key)) is int and details[key] >= 0 else 0
+    if type(result["total_tokens"]) is not int or result["total_tokens"] < 0:
+        result["total_tokens"] = prompt + completion
+    return result
+
+
 def parse_response(payload, names, enabled, state, model, session_id, streamed_text=""):
     if payload.get("status") != "completed" or payload.get("error") or payload.get("incomplete_details"):
         raise ValueError("Incomplete Bedrock response")
@@ -93,16 +110,9 @@ def parse_response(payload, names, enabled, state, model, session_id, streamed_t
     metadata = {"provider": "bedrock_search"}
     if enabled:
         metadata["native_search"] = {"provider": "bedrock_search", "enabled": True, "observed": bool(observed or links), "citations": links}
-    usage = payload.get("usage")
-    if usage:
-        prompt, completion = usage["input_tokens"], usage["output_tokens"]
-        metadata["usage"] = {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": usage.get("total_tokens", prompt + completion),
-            "cache_read_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0),
-            "reasoning_tokens": (usage.get("output_tokens_details") or {}).get("reasoning_tokens", 0),
-        }
+    usage = response_usage(payload)
+    if usage is not None:
+        metadata["usage"] = usage
     else:
         metadata["usage_available"] = False
     if state:

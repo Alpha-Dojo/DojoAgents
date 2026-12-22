@@ -23,6 +23,7 @@ from botocore.response import URLLib3ReadTimeoutError as StreamReadTimeout
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
 from dojoagents.agent.events import emit_stream_delta
 from dojoagents.agent.models import LLMResult, ToolCall
+from dojoagents.agent.provider_stream import mark_model_chunk
 from dojoagents.agent.providers import ProviderReadTimeout, log_model_request, model_request_log
 from dojoagents.agent.telemetry import LLMCallEvent, emit
 from dojoagents.config.bedrock import bedrock_location, validate_bedrock_key, validate_bedrock_model
@@ -301,6 +302,8 @@ def _read_stream(events, ctx, started, callback, response, *, no_arg_tools=()):
                 raise BedrockError("Unsupported Bedrock stream block")
         elif kind == "contentBlockDelta":
             delta = data["delta"]
+            if delta.get("text") or delta.get("reasoningContent") or (delta.get("toolUse") or {}).get("input"):
+                mark_model_chunk(ctx, started, content=bool(delta.get("text", "").strip()))
             if _is_redacted_reasoning(delta) and (not current or current is _REDACTED):
                 current = _REDACTED
             elif set(delta) == {"text"} and (not current or "text" in current):
@@ -308,8 +311,6 @@ def _read_stream(events, ctx, started, callback, response, *, no_arg_tools=()):
                     current = {"text": ""}
                 value = delta["text"]
                 current["text"] += value
-                if value.strip() and ctx["ttfc_ms"] is None:
-                    ctx["ttfc_ms"] = int((time.perf_counter() - started) * 1000)
                 if value and callback:
                     anyio.from_thread.run(emit_stream_delta, callback, value)
             elif set(delta) == {"toolUse"} and current and "toolUse" in current:
@@ -467,6 +468,8 @@ class BedrockNativeProvider:
                 started_at=started_at,
                 request_ms=int((time.perf_counter() - started) * 1000),
                 ttfc_ms=ctx["ttfc_ms"],
+                ttft_ms=ctx.get("ttft_ms"),
+                decode_ms=ctx.get("decode_ms"),
                 usage=result.metadata.get("usage"),
             )
         )

@@ -335,3 +335,118 @@ async def test_bedrock_search_preserves_profile(prefix, base_id, wire):
 def test_reject_invalid_bedrock_search_profiles(model):
     with pytest.raises(ValueError, match="Expected a Bedrock search profile"):
         validate_search_profile(model)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", MODELS)
+@pytest.mark.parametrize("mode", ["stream", "json", "bad_tool", "failed_stream", "http_error", "auxiliary", "no_search", "citation_only", "cancel"])
+async def test_search_invocation_telemetry(monkeypatch, wire, name, mode):
+    from unittest.mock import Mock
+    from dojoagents.agent import telemetry
+    from dojoagents.agent.usage import UsageCollector, bind_usage_collector
+
+    receiver = Mock()
+    monkeypatch.setattr(telemetry, "_HOOKS", [receiver])
+    requests, replies = wire
+    stream = mode in ("stream", "failed_stream", "cancel")
+    if name == AWS:
+        output = [HOSTED, {**HOSTED, "id": "other"}] if mode not in ("no_search", "auxiliary", "citation_only") else []
+        output.append(answer([] if mode in ("no_search", "auxiliary") else [ANN]))
+        if mode == "bad_tool":
+            output.append(CALL)
+        body = aws(*output)
+        body["usage"].update(input_tokens_details={"cached_tokens": 2}, output_tokens_details={"reasoning_tokens": 1})
+        frames = [
+            {"type": "response.created"},
+            {"type": "response.web_search_call.in_progress", "item_id": "search"},
+            {"type": "response.output_item.done", "output_index": 0, "item": HOSTED},
+            {"type": "response.reasoning_summary_text.delta", "delta": "thinking"},
+            {"type": "response.output_text.delta", "delta": "中🙂"},
+            {"type": "response.incomplete" if mode == "failed_stream" else "response.completed", "response": body},
+        ]
+    else:
+        parts = []
+        if mode not in ("no_search", "auxiliary", "citation_only"):
+            parts = [{"toolCall": {"id": key, "toolType": "GOOGLE_SEARCH_WEB"}} for key in ("search", "other")]
+            parts.append({"toolResponse": {"id": "search", "toolType": "GOOGLE_SEARCH_WEB"}})
+        if mode == "bad_tool":
+            parts.append({"functionCall": {"name": "missing", "id": "f", "args": {}}})
+        parts.append({"text": "中🙂"})
+        body = google(parts, finishReason="STOP", groundingMetadata={} if mode in ("no_search", "auxiliary") else GROUND)
+        body["usageMetadata"] = {"promptTokenCount": 3, "candidatesTokenCount": 4, "totalTokenCount": 7, "cachedContentTokenCount": 2, "thoughtsTokenCount": 1}
+        frames = [google([{"text": "thinking", "thought": True}]), body]
+        if mode == "failed_stream":
+            frames.append({"error": {"message": "invalid"}})
+    if mode == "cancel":
+
+        class Pending(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield sse(frames[-2] if name == AWS else frames[-1]).content
+                await anyio.sleep_forever()
+
+        replies.append(httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Pending()))
+    elif mode == "http_error":
+        replies.append(httpx.Response(429, text="hidden"))
+    else:
+        replies.append(sse(*frames) if stream else httpx.Response(200, json=body))
+    collector = UsageCollector(session_uid="s", run_id="r", turn_id="t")
+    metered = MeteredLLMProvider(provider(name))
+    with telemetry.bind_run_id("r"), bind_usage_collector(collector):
+        coro = metered.chat(MESSAGES, [], model=MODELS[name], stream=stream, metadata={"_dojo_search_enabled": mode != "auxiliary"})
+        if mode in ("bad_tool", "failed_stream", "http_error"):
+            with pytest.raises((ValueError, RuntimeError)):
+                await coro
+        elif mode == "cancel":
+            with anyio.move_on_after(0.1) as scope:
+                await coro
+            assert scope.cancel_called
+        else:
+            await coro
+    assert len(requests) == len(collector.records) == receiver.on_llm_call_end.call_count == 1
+    event = receiver.on_llm_call_end.call_args.args[0]
+    record = collector.last_record
+    details = record.model_request
+    assert event.invocation_id == record.invocation_id
+    assert details["attempt"] == 1 and details["http_status"] == (429 if mode == "http_error" else 200)
+    stats = details["native_search"]
+    assert stats == event.native_search
+    assert stats["enabled"] == (mode != "auxiliary")
+    assert all(key not in json.dumps(details) for key in ("hidden", "suggestions", URL, "thinking", "other"))
+    if mode == "cancel":
+        assert event.status == record.status == "cancelled"
+        return
+    if mode == "http_error":
+        assert event.status == record.status == "failed"
+        assert details["error_code"] == event.error_code and stats["observed"] is None
+        return
+    assert record.total_tokens == event.usage["total_tokens"] == 7
+    assert record.quality == "actual" and record.reasoning_tokens == 1 and record.cache_read_tokens == 2
+    if mode in ("bad_tool", "failed_stream"):
+        assert record.status == event.status == "failed" and event.error_code == details["error_code"]
+        assert stats["search_call_count"] == 2
+        return
+    if stream:
+        assert 0 <= event.ttft_ms <= event.ttfc_ms and event.decode_ms >= 0
+        assert event.ttft_ms == details["ttft_ms"] and event.decode_ms == details["decode_ms"]
+    else:
+        assert event.ttft_ms is event.ttfc_ms is event.decode_ms is None
+    if mode == "auxiliary":
+        assert stats["observed"] is None
+    elif mode == "no_search":
+        assert stats["observed"] is False and stats["citation_count"] == 0
+    else:
+        assert stats["observed"] and stats["citation_count"] == 1
+        assert stats["search_call_count"] == (None if mode == "citation_only" else 2)
+
+
+def test_chunk_timing_counts_reasoning_before_content_and_stops_at_last_delta(monkeypatch):
+    from dojoagents.agent import provider_stream
+
+    times = iter([10.125, 10.5, 11.125])
+    monkeypatch.setattr(provider_stream.time, "perf_counter", lambda: next(times))
+    ctx = {"ttfc_ms": None}
+    provider_stream.mark_model_chunk(ctx, 10)
+    assert ctx == {"ttft_ms": 125, "ttfc_ms": None, "decode_ms": 0}
+    provider_stream.mark_model_chunk(ctx, 10, content=True)
+    provider_stream.mark_model_chunk(ctx, 10, content=True)
+    assert ctx == {"ttft_ms": 125, "ttfc_ms": 500, "decode_ms": 1000}
