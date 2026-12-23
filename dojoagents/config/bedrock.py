@@ -4,7 +4,16 @@ import re
 
 from dojoagents.config.models import ProviderDefaults
 
-DEFAULTS = ProviderDefaults(max_retries=0, strict_selection=True, local_context_window=128000, input_modalities=("text",))
+CONVERSE_MAX_IMAGE_BYTES = 3_932_160  # 3.75 MiB
+CONVERSE_MAX_IMAGES = 20
+
+DEFAULTS = ProviderDefaults(max_retries=0, strict_selection=True, local_context_window=128000)
+
+
+def bedrock_input_modalities(modalities: tuple[str, ...]) -> tuple[str, ...]:
+    """Capabilities come from the selected model binding, independent of the window size."""
+    return ("text", "image") if "image" in modalities else ("text",)
+
 
 REGION = "us-east-1"
 ENDPOINT = f"https://bedrock-runtime.{REGION}.amazonaws.com"

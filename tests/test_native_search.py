@@ -450,3 +450,28 @@ def test_chunk_timing_counts_reasoning_before_content_and_stops_at_last_delta(mo
     provider_stream.mark_model_chunk(ctx, 10, content=True)
     provider_stream.mark_model_chunk(ctx, 10, content=True)
     assert ctx == {"ttft_ms": 125, "ttfc_ms": 500, "decode_ms": 1000}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_bedrock_search_keeps_text_and_images_in_order(wire, stream):
+    p = provider(AWS)
+    image = {"image": {"format": "jpeg", "source": {"bytes": b"abc"}}}
+    history = [{"role": "user", "content": [{"text": "one"}, image, {"text": "two"}, image]}]
+    messages = p.prepare_strands_messages(history, "system")
+    body = aws(HOSTED, answer())
+    wire[1].append(sse({"type": "response.completed", "response": body}) if stream else httpx.Response(200, json=body))
+    result = await p.chat(messages, TOOLS, model=MODELS[AWS], stream=stream)
+    assert result.metadata["native_search"]["observed"]
+    sent = wire[0][0][1]
+    assert sent["tools"][0]["type"] == "web_search"
+    expected = {"type": "input_image", "image_url": "data:image/jpeg;base64,YWJj"}
+    assert sent["input"][1]["content"] == [{"type": "input_text", "text": "one"}, expected, {"type": "input_text", "text": "two"}, expected]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["https://example.org/image", "data:image/png;base64,invalid", "s3://some/file"])
+async def test_bedrock_search_rejects_unverified_image_sources(wire, url):
+    with pytest.raises(ValueError):
+        await provider(AWS).chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], [], model=MODELS[AWS])
+    assert not wire[0]

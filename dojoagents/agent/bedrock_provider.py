@@ -1,4 +1,4 @@
-"""API-key-only Bedrock Runtime adapter for text and client-side tools."""
+"""Bedrock Converse adapter for text, inline user images and client-side tools."""
 
 from __future__ import annotations
 
@@ -22,11 +22,12 @@ from botocore.response import URLLib3ReadTimeoutError as StreamReadTimeout
 
 from dojoagents.agent.context_length import ContextLengthExceededError, parse_context_length_error
 from dojoagents.agent.events import emit_stream_delta
+from dojoagents.agent.multimodal import parse_data_image_url
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.provider_stream import mark_model_chunk
 from dojoagents.agent.providers import ProviderReadTimeout, log_model_request, model_request_log
 from dojoagents.agent.telemetry import LLMCallEvent, emit
-from dojoagents.config.bedrock import bedrock_location, validate_bedrock_key, validate_bedrock_model
+from dojoagents.config.bedrock import CONVERSE_MAX_IMAGES, CONVERSE_MAX_IMAGE_BYTES, bedrock_location, validate_bedrock_key, validate_bedrock_model
 from dojoagents.config.models import LLMProviderConfig
 from dojoagents.utils.async_runtime import run_sync_bounded, sdk_io_limiter
 
@@ -122,6 +123,23 @@ def _haiku_no_arg_tools(body):
     return names
 
 
+def _user_image(part):
+    if "image" in part:
+        image = part["image"]
+        if not isinstance(image, dict) or not isinstance(image.get("source"), dict):
+            raise BedrockError("Invalid Bedrock image")
+        fmt, data = image.get("format"), image["source"].get("bytes")
+    else:
+        source = part.get("image_url")
+        parsed = parse_data_image_url(source.get("url", "")) if isinstance(source, dict) else None
+        if not parsed:
+            raise BedrockError("Bedrock expects an inline image")
+        fmt, data = parsed
+    if fmt not in ("png", "jpeg", "gif", "webp") or not isinstance(data, bytes) or not data or len(data) > CONVERSE_MAX_IMAGE_BYTES:
+        raise BedrockError("Invalid Bedrock image format or size (maximum 3.75 MB)")
+    return {"image": {"format": fmt, "source": {"bytes": data}}}
+
+
 def _request(messages, tools, model):
     body = {"modelId": model, "messages": []}
     if _is_haiku_55(model):
@@ -141,6 +159,7 @@ def _request(messages, tools, model):
         body["toolConfig"] = {"tools": specs}
 
     pending = set()
+    image_count = 0
     for msg in messages:
         role = msg["role"]
         content = msg.get("content")
@@ -163,7 +182,14 @@ def _request(messages, tools, model):
             fn = tc["function"]
             parts.append({"toolUse": {"toolUseId": tc["id"], "name": fn["name"], "input": fn["arguments"]}})
         for part in parts:
-            if "text" in part:
+            if "image" in part or part.get("type") == "image_url":
+                if role != "user" or pending:
+                    raise BedrockError("Images are only supported in user messages")
+                image_count += 1
+                if image_count > CONVERSE_MAX_IMAGES:
+                    raise BedrockError("Bedrock supports at most 20 images")
+                blocks.append(_user_image(part))
+            elif "text" in part:
                 if part["text"].strip():
                     blocks.append({"text": part["text"]})
             elif "toolUse" in part and role == "assistant":
@@ -187,7 +213,7 @@ def _request(messages, tools, model):
                 # Historical reasoning from other providers must never be replayed.
                 continue
             else:
-                raise BedrockError("Bedrock chat supports text and tools only")
+                raise BedrockError("Unsupported Bedrock content block")
         if blocks:
             history = body["messages"]
             if history and history[-1]["role"] == role:

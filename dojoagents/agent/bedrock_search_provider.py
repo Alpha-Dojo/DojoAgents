@@ -32,8 +32,26 @@ class BedrockSearchProvider:
     @staticmethod
     def prepare_strands_messages(history, system_prompt):
         from dojoagents.agent.loop import strands_to_dojo_messages
+        from dojoagents.agent.multimodal import strands_image_block_to_openai_part
 
-        messages = strands_to_dojo_messages(history, system_prompt)
+        messages = strands_to_dojo_messages([], system_prompt)
+        for msg in history:
+            blocks = msg.get("content", [])
+            if not any("image" in b for b in blocks):
+                messages.extend(strands_to_dojo_messages([msg], None))
+                continue
+            if msg["role"] != "user" or any("text" not in b and "image" not in b for b in blocks):
+                raise ValueError("Images require a user message containing only text and images")
+            parts = []
+            for block in blocks:
+                if "image" in block:
+                    image = strands_image_block_to_openai_part(block)
+                    if not image:
+                        raise ValueError("Invalid Bedrock image")
+                    parts.append(image)
+                else:
+                    parts.append({"type": "text", "text": block["text"]})
+            messages.append({"role": "user", "content": parts})
         results = (b["toolResult"] for msg in history for b in msg.get("content", []) if "toolResult" in b)
         for message in messages:
             if message["role"] == "tool":

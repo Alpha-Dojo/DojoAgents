@@ -3,6 +3,22 @@
 import json
 from dojoagents.agent.models import LLMResult, ToolCall
 from dojoagents.agent.native_search import citation
+from dojoagents.agent.multimodal import parse_data_image_url
+
+
+def _user_parts(parts):
+    content = []
+    for part in parts:
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            content.append({"type": "input_text", "text": part["text"]})
+        elif part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+            url = part["image_url"].get("url")
+            if not isinstance(url, str) or not parse_data_image_url(url):
+                raise ValueError("Bedrock Responses expects an inline image")
+            content.append({"type": "input_image", "image_url": url})
+        else:
+            raise ValueError("Unsupported Bedrock Responses user content")
+    return content
 
 
 def input_items(messages, state, model, session_id):
@@ -23,6 +39,9 @@ def input_items(messages, state, model, session_id):
                     "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
                 }
             )
+            continue
+        if role == "user" and isinstance(content, list) and not pending:
+            items.append({"role": "user", "content": _user_parts(content)})
             continue
         if pending or role not in ("assistant", "user", "system") or not isinstance(content, str):
             raise ValueError("Expected complete text history")
