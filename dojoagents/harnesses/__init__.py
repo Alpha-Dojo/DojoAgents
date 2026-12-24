@@ -1,8 +1,10 @@
 """The single formal Harness capability namespace."""
 
+from dojoagents.memory.interfaces.contracts import MemoryPolicySpec
+
 from .base import AgentHarness, HarnessDescriptor, validate_harness
 from .builder import HarnessBuilder
-from .capabilities import HarnessCapabilities
+from .capabilities import HarnessCapabilities, HistoryPolicy
 from .context import (
     HarnessBuildContext,
     HarnessRuntimeContext,
@@ -31,12 +33,14 @@ from .state import (
 )
 
 __all__ = [
+    "MemoryPolicySpec",
     "AgentHarness",
     "CapabilityConflictError",
     "CompletionDecision",
     "HarnessBuildContext",
     "HarnessBuilder",
     "HarnessCapabilities",
+    "HistoryPolicy",
     "HarnessDescriptor",
     "HarnessError",
     "HarnessLifecycleError",

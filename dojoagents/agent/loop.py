@@ -20,6 +20,7 @@ from dojoagents.agent.empty_assistant import (
     empty_assistant_user_message,
     last_assistant_turn_empty,
 )
+from dojoagents.memory.interfaces.dispatch import MemoryDispatch
 from dojoagents.agent.models import AgentResponse, ChatRequest, ToolCall
 from dojoagents.agent.providers import LLMProvider
 from dojoagents.config.models import AgentConfig
@@ -30,6 +31,7 @@ from dojoagents.skills.manager import SkillManager
 from dojoagents.tasks.manager import TaskPromptManager
 from dojoagents.tools.executor import ToolExecutor
 from dojoagents.agent.telemetry import bind_run_id
+from dojoagents.memory.telemetry import observe_run, remember_projection, memory_call
 from dojoagents.logging import LOGGER
 
 from dojoagents.agent.think_scrubber import StreamingThinkScrubber
@@ -68,6 +70,7 @@ from dojoagents.agent.session_attachments import (
     format_session_attachments_block,
 )
 from dojoagents.agent.provider_state import ProviderConversationState
+from dojoagents.config import SEARCH_PROVIDERS
 from dojoagents.config.models import LLMProviderConfig
 
 
@@ -104,6 +107,8 @@ def _base_url_origin(value: str) -> str:
 
 
 class GuardrailHaltException(Exception):
+    PUBLIC_MESSAGE = "Tool execution stopped before a final answer was available."
+
     def __init__(self, message: str, stopped_reason: str):
         super().__init__(message)
         self.message = message
@@ -286,6 +291,7 @@ class DojoStrandsModelBridge(Model):
     def __init__(self, llm_provider: Any, model_id: str):
         self.llm_provider = ensure_metered_provider(llm_provider)
         self._model_id = model_id
+        self.before_send = None
         self._config = {"context_window_limit": 128000}
 
     def update_config(self, **model_config: Any) -> None:
@@ -350,6 +356,8 @@ class DojoStrandsModelBridge(Model):
                     len(dojo_tools),
                     str((invocation_state or {}).get("session_id") or ""),
                 )
+                if self.before_send:
+                    await self.before_send()
                 res = await self.llm_provider.chat(
                     dojo_msgs,
                     dojo_tools,
@@ -382,6 +390,8 @@ class DojoStrandsModelBridge(Model):
                     )
                     if compressed:
                         dojo_msgs = provider_messages(agent.messages, system_prompt)
+                        if self.before_send:
+                            await self.before_send()
                         res = await self.llm_provider.chat(
                             dojo_msgs,
                             dojo_tools,
@@ -442,6 +452,10 @@ class DojoStrandsModelBridge(Model):
                     else:
                         llm_result = item
                         if invocation_state is not None:
+                            search = (llm_result.metadata or {}).get("native_search")
+                            invocation_state.pop("_dojo_answer_search", None)
+                            if search and not llm_result.tool_calls:
+                                invocation_state["_dojo_answer_search"] = (llm_result.content, search)
                             usage = (llm_result.metadata or {}).get("usage")
                             if isinstance(usage, dict):
                                 invocation_state["_dojo_last_usage"] = dict(usage)
@@ -745,7 +759,18 @@ class AgentLoop:
     ) -> AgentResponse:
         """Run one turn with optional canonical persistence and Harness lifecycle hooks."""
 
+        search_provider = getattr(self.llm_provider, "name", "")
+        using_search = search_provider in SEARCH_PROVIDERS
+        if using_search and request.allow_native_search is not True:
+            raise PermissionError("Native search requires host authorization")
+        if search_provider == "gemini_search" and request.metadata.get("persist_session", True) is not False:
+            raise PermissionError("Gemini search requires a non-persistent session")
         canonical_run = None
+        scoped = isinstance(self.memory_sync_worker, MemoryDispatch)
+        if scoped and request.metadata.get("_dojo_recovering"):
+            raise PermissionError("cannot safely replay scoped transcript without its original pin")
+        if scoped and (not request.memory_source or not request.memory_source.is_private_user(request.user_id)):
+            request = replace(request, context={}, runtime_content=None, quant=None, metadata={"persist_session": request.metadata.get("persist_session", True)})
         active_request = request
         active_sink = event_sink
         if self.session_service is not None and request.metadata.get("persist_session", True) is not False:
@@ -753,6 +778,7 @@ class AgentLoop:
                 raise RuntimeError("canonical sessions require a harness descriptor")
             from dojoagents.agent.session_run import CanonicalAgentRun
 
+            capabilities = getattr(self.harness_runtime, "capabilities", None)
             canonical_run = await CanonicalAgentRun.begin(
                 self.session_service,
                 request,
@@ -760,12 +786,15 @@ class AgentLoop:
                 model=self.config.model or "unconfigured",
                 agent_id="dojo-agent",
                 event_sink=event_sink,
+                history_policy=getattr(capabilities, "history_policy", None),
                 memory_sync_worker=self.memory_sync_worker,
                 task_group=task_group,
                 owner_cancel_scope=owner_cancel_scope,
             )
             active_request = canonical_run.request
             active_sink = canonical_run.event_sink
+        if scoped:
+            active_request = replace(active_request, metadata={**active_request.metadata, "history": []})
         active_request.metadata["_dojo_task_group"] = task_group
         from dojoagents.multi_agent.team import current_agent_team
 
@@ -775,7 +804,7 @@ class AgentLoop:
 
         cache_plan = None
         cache_collector = None
-        if canonical_run is not None and self.chat_cache is not None:
+        if not using_search and canonical_run is not None and self.chat_cache is not None:
             from dojoagents.chat_cache import (
                 CacheContext,
                 CacheEventCollector,
@@ -867,7 +896,7 @@ class AgentLoop:
             from dojoagents.harnesses.state import HarnessSessionState
 
             state = HarnessSessionState()
-            if canonical_run is not None and self.harness_descriptor is not None:
+            if not scoped and canonical_run is not None and self.harness_descriptor is not None:
                 capabilities = getattr(self.harness_runtime, "capabilities", None)
                 codec = getattr(capabilities, "state_codec", None)
                 state_handle = self.session_service.harness_session(
@@ -921,8 +950,17 @@ class AgentLoop:
         # Telemetry context: run_id resolved just above; events emitted anywhere
         # in the tree (LLM provider, tool executor) inherit it. Scoped to the run
         # like the usage collector, so no metadata side channel is needed.
-        with bind_usage_collector(collector), bind_run_id(run_id):
+        from dojoagents.memory.skill_manager import skill_access
+
+        with (
+            bind_usage_collector(collector),
+            bind_run_id(run_id),
+            skill_access(active_request),
+            observe_run(active_request, collector.harness_id, turn_id, self.memory_sync_worker),
+        ):
             try:
+                if scoped:
+                    await self.skill_manager.prepare(self.harness_descriptor.id)
                 turn_result = await self._run_core(
                     active_request,
                     event_sink=active_sink,
@@ -951,6 +989,9 @@ class AgentLoop:
                 if callable(before_commit):
                     await before_commit()
                 if canonical_run is not None:
+                    if scoped:
+                        await self.skill_manager.validate_skills()
+                        canonical_run.skill_usage = self.skill_manager.usage()
                     await canonical_run.commit(response, transcript=turn_result.transcript)
                 if cache_plan is not None and cache_collector is not None:
                     cache_ref = cache_plan.cache_id[:16]
@@ -1034,6 +1075,10 @@ class AgentLoop:
         turn_context: Any | None = None,
         canonical_run: Any | None = None,
     ) -> _AgentTurnResult:
+        worker = self.memory_sync_worker
+        projection = None
+        if isinstance(worker, MemoryDispatch):
+            projection = await self.memory_manager.project(worker, request, self.config.model, canonical_run)
         plugin_registry = get_plugin_registry()
         used_tokens = 0
         remaining_tokens = getattr(self.config, "session_max_tokens", 500000)
@@ -1069,6 +1114,7 @@ class AgentLoop:
             "channel": request.channel,
             "_dojo_task_group": request.metadata.get("_dojo_task_group"),
         }
+        fail_on_halt = canonical_run is not None and request.metadata.get("_fail_on_tool_guardrail") is True
         prepared_tool_call_ids: set[str] = set()
         tool_ledger = canonical_run if canonical_run is not None else request.metadata.get("_agent_tool_ledger")
 
@@ -1311,6 +1357,10 @@ class AgentLoop:
                     "attachments",
                 )
             )
+        if projection:
+            remember_projection(projection)
+            blocks.append(projection.text)
+            context_sources.append(PromptContextSource("core.memory.private", "memory", projection.text, "core:memory-manager", "memory"))
         system = "\n\n".join(block for block in blocks if block)
 
         # Plan activation check
@@ -1372,13 +1422,30 @@ class AgentLoop:
         invocation_state["_dojo_token_ledger"] = token_ledger
         invocation_state["_dojo_event_sink"] = event_sink
         invocation_state["_dojo_compression_policy"] = compression_policy
-        invocation_state["_dojo_provider_state"] = self.provider_state
+        invocation_state["_dojo_provider_state"] = ProviderConversationState() if isinstance(worker, MemoryDispatch) else self.provider_state
+        if provider_name in SEARCH_PROVIDERS:
+            invocation_state["_dojo_search_enabled"] = True
+            invocation_state["_dojo_provider_state"] = ProviderConversationState()
         invocation_state["_dojo_image_turn"] = image_turn
         invocation_state["_dojo_context_sources"] = tuple(context_sources)
         invocation_state["_dojo_base_context_source_count"] = len(context_sources)
         invocation_state["_dojo_context_window"] = session_max_tokens
 
         model = DojoStrandsModelBridge(self.usage_llm_provider, model_id)
+        if projection or isinstance(worker, MemoryDispatch):
+
+            async def validate_projection():
+                if isinstance(worker, MemoryDispatch):
+                    await self.skill_manager.validate_skills()
+                if projection:
+                    with memory_call("validate", layer="L3"):
+                        await projection.validate()
+                if projection and canonical_run is not None:
+                    usage = canonical_run.memory_usage
+                    usage["model"] = model_id
+                    usage["used"] = [row["revision"] for row in projection.rows]
+
+            model.before_send = validate_projection
         invocation_state["_dojo_local_context"] = provider_cfg.context_lookup_mode == "local"
         invocation_state["_dojo_context_cap"] = cap
         invocation_state["_dojo_context_bridge"] = model
@@ -1529,6 +1596,8 @@ class AgentLoop:
         strands_tools = []
         excluded_tools = IMAGE_TURN_EXCLUDED_TOOLS if image_turn else frozenset()
         for spec in self.tool_executor.registry.all():
+            if provider_name in SEARCH_PROVIDERS and spec.name == "web_search":
+                continue
             if spec.name in excluded_tools:
                 continue
             strands_tools.append(
@@ -1836,7 +1905,15 @@ class AgentLoop:
 
         # Define after tool call hook for guardrails
         async def check_guardrails_after(event: AfterToolCallEvent) -> None:
+            # Strands can re-enter this hook with a synthetic failure after a hook raised.
+            if isinstance(event.exception, (SessionLeaseLostError, GuardrailHaltException)):
+                raise event.exception
             if not event.tool_use or not event.result:
+                return
+            call_id = event.tool_use.get("toolUseId") or event.tool_use.get("id")
+            durable_call_id = str(call_id or "")
+            if canonical_run is not None and (event.cancel_message is not None or durable_call_id not in prepared_tool_call_ids):
+                # A denied or duplicate call did not execute and cannot finish the original.
                 return
             tool_name = event.tool_use.get("name")
             args = event.tool_use.get("input") or {}
@@ -1885,10 +1962,9 @@ class AgentLoop:
                     # Replace result with analyst summary
                     event.result["content"] = [{"type": "text", "text": data_results[0]}]
 
+            decision = None
             if self.config.enable_guardrails:
                 decision = self.guardrails.after_call(tool_name, args, raw_result, failed=is_failed)
-                if decision.should_halt:
-                    raise GuardrailHaltException(decision.message, "guardrail_halt")
                 if decision.action == ToolGuardrailAction.WARN:
                     from dojoagents.agent.guardrails import append_toolguard_guidance
 
@@ -1896,7 +1972,6 @@ class AgentLoop:
                     event.result["content"] = [{"type": "text", "text": warned_content}]
 
             if event.tool_use:
-                call_id = event.tool_use.get("toolUseId") or event.tool_use.get("id")
                 matched_result = None
                 for index, result in enumerate(invocation_state.get("_dojo_tool_results", [])):
                     if result.call_id == call_id:
@@ -1940,7 +2015,6 @@ class AgentLoop:
                         )
                 tool_trace.append(trace_item)
                 harness_state.tool_trace = tool_trace
-                durable_call_id = str(call_id or "")
                 if tool_ledger is not None and durable_call_id in prepared_tool_call_ids:
                     await tool_ledger.finish_tool(
                         durable_call_id,
@@ -1948,6 +2022,8 @@ class AgentLoop:
                         not is_failed,
                     )
                     prepared_tool_call_ids.discard(durable_call_id)
+            if decision is not None and decision.should_halt:
+                raise GuardrailHaltException(decision.message, "guardrail_halt")
 
         hooks.append(check_guardrails_before)
         hooks.append(check_guardrails_after)
@@ -2045,15 +2121,18 @@ class AgentLoop:
                 cleaned = re.sub(r"<thought>.*?</thought>", "", cleaned, flags=re.DOTALL)
             return cleaned.strip()
 
+        async def _invoke_agent(prompt: Any, *, budget: Limits = limits) -> Any:
+            from strands.types.exceptions import EventLoopException
+
+            try:
+                return await agent.invoke_async(prompt=prompt, invocation_state=invocation_state, limits=budget)
+            except EventLoopException as exc:
+                # Preserve fencing and guardrail signals on initial and recovery calls.
+                if isinstance(exc.__cause__, (SessionLeaseLostError, GuardrailHaltException)):
+                    raise exc.__cause__
+                raise
+
         try:
-
-            async def _invoke_agent(prompt: Any) -> Any:
-                return await agent.invoke_async(
-                    prompt=prompt,
-                    invocation_state=invocation_state,
-                    limits=limits,
-                )
-
             result = await _invoke_agent(user_prompt)
             response_text = _scrub_response_text(str(result).strip())
             iterations = result.metrics.cycle_count if result.metrics else 1
@@ -2092,18 +2171,11 @@ class AgentLoop:
             if not response_text and stopped_reason != "iteration_limit" and last_assistant_turn_empty(agent.messages):
                 response_text = empty_assistant_user_message(locale)
                 stopped_reason = "empty_assistant"
-        except Exception as e:
-            target_exc = e
-            from strands.types.exceptions import EventLoopException
-
-            if isinstance(e, EventLoopException) and isinstance(e.__cause__, GuardrailHaltException):
-                target_exc = e.__cause__
-
-            if isinstance(target_exc, GuardrailHaltException):
-                ghe = target_exc
-                response_text = ghe.message
+        except Exception as exc:
+            if isinstance(exc, GuardrailHaltException):
+                response_text = exc.message
                 iterations = len(agent.messages) // 2 or 1
-                stopped_reason = ghe.stopped_reason
+                stopped_reason = exc.stopped_reason
                 response_text = self._run_exit_hooks(response_text, request, agent.messages, completed=False)
                 if stopped_reason == "guardrail_halt":
                     if not response_text.startswith("Blocked"):
@@ -2119,6 +2191,8 @@ class AgentLoop:
                     "session_tokens": token_state.snapshot(),
                 }
                 apply_turn_usage(metadata)
+                if stopped_reason == "guardrail_halt" and fail_on_halt:
+                    raise GuardrailHaltException(GuardrailHaltException.PUBLIC_MESSAGE, stopped_reason) from exc
                 return _AgentTurnResult(
                     AgentResponse(
                         content=response_text,
@@ -2129,7 +2203,7 @@ class AgentLoop:
                 )
             else:
                 if event_sink is not None and canonical_run is None:
-                    event_sink.error(str(target_exc))
+                    event_sink.error(str(exc))
                 raise
 
         # Flush think scrubber if needed
@@ -2190,11 +2264,7 @@ class AgentLoop:
                     # Fresh turn budget per recovery so a long first invoke cannot starve
                     # the remaining workflow (web_search loops, write_session_file, etc.).
                     recovery_limits = Limits(turns=self.config.max_iterations)
-                    result = await agent.invoke_async(
-                        prompt=decision.recovery_prompt,
-                        invocation_state=invocation_state,
-                        limits=recovery_limits,
-                    )
+                    result = await _invoke_agent(decision.recovery_prompt, budget=recovery_limits)
                 response_text = _scrub_response_text(str(result).strip())
                 turn_context.final_response = response_text
                 if result.metrics:
@@ -2273,12 +2343,12 @@ class AgentLoop:
                         "agent_recovery",
                         "agent_recovery.harness_progress",
                     ):
-                        result = await agent.invoke_async(
-                            prompt=recovery_prompt,
-                            invocation_state=invocation_state,
-                            limits=limits,
-                        )
+                        result = await _invoke_agent(recovery_prompt)
+                except SessionLeaseLostError:
+                    raise
                 except Exception as exc:
+                    if fail_on_halt and isinstance(exc, GuardrailHaltException) and exc.stopped_reason == "guardrail_halt":
+                        raise
                     LOGGER.exception(
                         "Harness recovery invoke failed for session_id=%s",
                         request.session_id,
@@ -2297,6 +2367,20 @@ class AgentLoop:
                     metadata["stopped"] = "iteration_limit"
                     break
 
+        answer_search = invocation_state.get("_dojo_answer_search")
+        if answer_search:
+            original, search = answer_search
+            if original == response_text:
+                metadata["native_search"] = search
+            elif original.strip() == response_text:
+                offset = len(original) - len(original.lstrip())
+                links = []
+                for link in search["citations"]:
+                    adjusted = {"url": link["url"], "title": link["title"]}
+                    if "start" in link and offset <= link["start"] < link["end"] <= offset + len(response_text):
+                        adjusted.update(start=link["start"] - offset, end=link["end"] - offset)
+                    links.append(adjusted)
+                metadata["native_search"] = {**search, "citations": links}
         usage_summary = apply_turn_usage(metadata)
         token_ledger.save()
         if event_sink is not None:
@@ -2306,7 +2390,8 @@ class AgentLoop:
             # outer SSE sink. Emitting done here would close the stream after step 1.
             defer_done = bool(request.metadata.get("pipeline")) or bool(request.metadata.get("defer_run_done"))
             if not defer_done:
-                event_sink.done(model_id=model_id, tool_trace=tool_trace, tool_steps=len(tool_trace))
+                extra = {"native_search": metadata["native_search"]} if provider_name == "bedrock_search" and "native_search" in metadata else {}
+                event_sink.done(model_id=model_id, tool_trace=tool_trace, tool_steps=len(tool_trace), **extra)
         LOGGER.info(
             "AgentLoop.run complete: session_id=%s response_len=%d saw_content_delta=%s tool_steps=%d stopped=%s",
             request.session_id,

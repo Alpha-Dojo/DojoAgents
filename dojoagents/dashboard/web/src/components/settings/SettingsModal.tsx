@@ -4,6 +4,7 @@ import { useAgentModel } from '../../agent/AgentModelContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import type { ProviderForm, ProviderHeaderForm, SettingsConfig, SettingsFormState } from '../../types/settings';
 import { DojoButton, DojoInput, DojoSelect } from '../ui';
+import { PersonalMemory } from './PersonalMemory';
 import './SettingsModal.css';
 
 const LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
@@ -359,6 +360,9 @@ function buildForm(cfg: SettingsConfig): SettingsFormState {
       },
     },
     memory: {
+      mode: asString(asRecord(cfg.memory).mode, 'legacy'),
+      extract: asBool(asRecord(cfg.memory).extract, false),
+      recall: asBool(asRecord(cfg.memory).recall, false),
       provider: asString(asRecord(cfg.memory).provider, 'skill_summary'),
       generated_skill_dir: asString(asRecord(cfg.memory).generated_skill_dir),
     },
@@ -1014,8 +1018,15 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               </Section>
 
               <Section title="Memory">
+                <CheckboxField label="Scoped personal memory (restart required)" checked={form.memory.mode === 'scoped'} onChange={(checked) => updateField((draft) => { draft.memory.mode = checked ? 'scoped' : 'legacy'; })} />
+                {form.memory.mode === 'scoped' ? <>
+                  <CheckboxField label="Extract trusted preferences with the configured model" checked={!!form.memory.extract} onChange={(checked) => updateField((draft) => { draft.memory.extract = checked; })} />
+                  <CheckboxField label="Recall in private sessions" checked={!!form.memory.recall} onChange={(checked) => updateField((draft) => { draft.memory.recall = checked; })} />
+                  <PersonalMemory />
+                </> : <>
                 <Field label="Provider">{textInput(form.memory.provider, (value) => updateField((draft) => { draft.memory.provider = value; }))}</Field>
                 <Field label="Generated Skill Dir">{textInput(form.memory.generated_skill_dir, (value) => updateField((draft) => { draft.memory.generated_skill_dir = value; }))}</Field>
+                </>}
               </Section>
 
               <Section title="Skills">

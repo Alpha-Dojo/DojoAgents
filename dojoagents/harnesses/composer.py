@@ -92,7 +92,7 @@ class RuntimeComposer:
 
         skill_resolution = resolve_extra_skill_sources(
             (),
-            config.harness.extra_skill_dirs,
+            config.harness.extra_skill_dirs if config.memory.mode == "legacy" else (),
             loaded_tools=set(builder.tool_names),
         )
         for warning in skill_resolution.warnings:

@@ -4,7 +4,16 @@ import re
 
 from dojoagents.config.models import ProviderDefaults
 
-DEFAULTS = ProviderDefaults(max_retries=0, strict_selection=True, local_context_window=128000, input_modalities=("text",))
+CONVERSE_MAX_IMAGE_BYTES = 3_932_160  # 3.75 MiB
+CONVERSE_MAX_IMAGES = 20
+
+DEFAULTS = ProviderDefaults(max_retries=0, strict_selection=True, local_context_window=128000)
+
+
+def bedrock_input_modalities(modalities: tuple[str, ...]) -> tuple[str, ...]:
+    """Capabilities come from the selected model binding, independent of the window size."""
+    return ("text", "image") if "image" in modalities else ("text",)
+
 
 REGION = "us-east-1"
 ENDPOINT = f"https://bedrock-runtime.{REGION}.amazonaws.com"
@@ -63,3 +72,25 @@ def validate_bedrock_key(key: str | None) -> None:
 def validate_bedrock_model(model: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?", model):
         raise ValueError("Expected a Bedrock model or inference profile ID")
+
+
+SEARCH_REGIONS = ("us-east-1", "us-east-2", "us-west-2")
+
+
+def search_location(config):
+    regions = config.options.get("model_regions", {})
+    if not isinstance(regions, dict):
+        raise ValueError("Invalid Bedrock model region mapping")
+    if config.model in regions:
+        location = bedrock_location(region=regions[config.model])
+    else:
+        location = bedrock_location(config.base_url, config.options.get("region"))
+    if location[0] not in SEARCH_REGIONS:
+        raise ValueError("Unsupported Bedrock search region")
+    return location
+
+
+def validate_search_profile(model: str) -> None:
+    """Validate Runtime profile syntax only. Model availability is determined by AWS."""
+    if not isinstance(model, str) or not re.fullmatch(r"(?:us|global)\.[a-z0-9][a-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?", model):
+        raise ValueError("Expected a Bedrock search profile: us.<provider>.<model> or global.<provider>.<model>")

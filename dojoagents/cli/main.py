@@ -37,8 +37,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dojoagents")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from dojoagents.cli.skill import add_skill_commands
+
+    add_skill_commands(sub)
     chat = sub.add_parser("chat")
     chat.add_argument("message", nargs="?", default="")
+    chat.add_argument("--session-id", default="cli")
+    memory = sub.add_parser("memory")
+    memory.add_argument("action", choices=("list", "knowledge", "consume", "correct", "forget", "configure"))
+    memory.add_argument("--config", default="~/.dojo/agents.yaml")
+    memory.add_argument("--purpose", default="research")
+    memory.add_argument("--asset")
+    memory.add_argument("--revision")
+    memory.add_argument("--operation")
+    memory.add_argument("--value")
+    memory.add_argument("--extract", action=argparse.BooleanOptionalAction)
+    memory.add_argument("--recall", action=argparse.BooleanOptionalAction)
+    memory.add_argument("--auto-skill-drafts", action=argparse.BooleanOptionalAction)
     chat.add_argument("--profile", default="default")
     chat.add_argument("--market", choices=["stock", "crypto"])
     chat.add_argument("--symbols", default="")
@@ -129,28 +144,79 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run_chat(args: argparse.Namespace) -> int:
-    runtime = Runtime.from_default_config()
+    from dojoagents.config.loader import ConfigStore
+    from dojoagents.memory.interfaces.contracts import Source
+    from dojoagents.utils.async_runtime import run_sync_bounded
+
+    store = ConfigStore()
+    scoped = (await run_sync_bounded(store.snapshot)).memory.mode == "scoped"
+    runtime = await Runtime.create(store, host="cli") if scoped else Runtime.from_default_config()
     request_context: dict[str, object] = {}
     if args.market and args.symbols:
         request_context["financial"] = {
             "market": args.market,
-            "symbols": [
-                symbol.strip()
-                for symbol in args.symbols.split(",")
-                if symbol.strip()
-            ],
+            "symbols": [symbol.strip() for symbol in args.symbols.split(",") if symbol.strip()],
             "timeframe": args.timeframe,
         }
-    response = await runtime.agent.run(
-        ChatRequest(
-            principal=SessionPrincipal("local"),
-            session_id="cli",
-            message=args.message or input("> "),
-            context=request_context,
+    try:
+        response = await runtime.agent.run(
+            ChatRequest(
+                principal=SessionPrincipal("local"),
+                session_id=args.session_id,
+                message=args.message or input("> "),
+                context=request_context,
+                memory_source=Source("local", "user") if scoped else None,
+            )
         )
-    )
+    finally:
+        if scoped:
+            await runtime.shutdown()
     LOGGER.info(response.content)
     return 0
+
+
+async def _run_memory(args: argparse.Namespace) -> int:
+    import json
+    from dojoagents.config.loader import ConfigStore
+    from dojoagents.memory.admin import PersonalMemory
+    from dojoagents.memory.telemetry import memory_call
+    from dojoagents.utils.async_runtime import run_sync_bounded
+
+    store = ConfigStore(args.config)
+    if args.action == "configure":
+        with memory_call("command", command="configure", origin="cli", tenant_id="default", user_id="local"):
+            raw = await run_sync_bounded(store.raw)
+            memory = raw.setdefault("memory", {})
+            memory["mode"] = "scoped"
+            for name in ("extract", "recall", "auto_skill_drafts"):
+                if getattr(args, name) is not None:
+                    memory[name] = getattr(args, name)
+            await run_sync_bounded(store.save_raw, raw)
+            LOGGER.info("Scoped memory configuration saved. Restart active runtimes.")
+            return 0
+    if (await run_sync_bounded(store.snapshot)).memory.mode != "scoped":
+        raise ValueError("enable scoped mode with memory configure first")
+    runtime = await Runtime.create(store, host="cli")
+    try:
+        service = PersonalMemory(runtime.agent.memory_sync_worker, SessionPrincipal("local"))
+        if args.action == "list":
+            result = await service.list()
+        elif args.action == "knowledge":
+            result = await service.knowledge(args.purpose)
+            if result is None:
+                raise ValueError("current knowledge inspection is not configured for this harness")
+        elif args.action == "consume":
+            result = await service.consume()
+        else:
+            if args.action == "correct" and not args.value:
+                raise ValueError("missing --value")
+            result = await service.change(args.asset, args.revision, args.operation, args.value if args.action == "correct" else None)
+        import sys
+
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    finally:
+        await runtime.shutdown()
 
 
 def _run_sessions(args: argparse.Namespace) -> int:
@@ -237,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
         if argv is not None:
             return int(exc.code)
         raise
+    if args.command == "skill":
+        from dojoagents.cli.skill import run_skill
+
+        return anyio.run(run_skill, args)
+    if args.command == "memory":
+        return anyio.run(_run_memory, args)
     if args.command == "chat":
         return anyio.run(_run_chat, args)
     if args.command == "dashboard":

@@ -11,6 +11,27 @@ This design is meant to:
 - keep memory synced with session history without storing the exact transcript inside memory files;
 - let the dashboard and export workflows reuse the same runtime session layer.
 
+## History replay for persistent sessions
+
+A harness using `SessionService` can call `builder.set_history_policy(policy)` once during `configure`. Omitting it preserves the existing replay behavior. The example below assumes a text-only application with no tools.
+
+```python
+class LastExchange:
+    async def project(self, *, principal, session_id, messages):
+        return messages[-2:]
+
+
+builder.set_history_policy(LastExchange())
+```
+
+After loading all history pages, the SDK passes an ordered tuple of committed, visible records to `HistoryPolicy.project`. Treat the records as read-only and return a sequence of visible records from the same session. Use `dataclasses.replace` for edits. Keep or remove tool calls and their results together.
+
+An empty projection suppresses fallback history from request metadata. Policy exceptions and records from another session, internal records, or uncommitted records stop the turn before the model call. The SDK allocates sequence numbers from the original records and handles pending recovery messages separately. Sessions using `MemoryDispatch` retain their separate memory path.
+
+## Tool guardrail stops
+
+In persistent sessions, the SDK finishes the executed tool's ledger entry before a guardrail stops the turn. Hosts can set `metadata["_fail_on_tool_guardrail"] = True` when constructing a `ChatRequest` to fail the run, emit one `agent_tool_guardrail_halted` error, and raise `GuardrailHaltException`. By default the response retains `stopped="guardrail_halt"`. On lease loss, the worker stops writing and propagates `SessionLeaseLostError`.
+
 ## Storage Layout
 
 Default session root:

@@ -9,6 +9,8 @@ from typing import Any
 import yaml
 
 from dojoagents.tools.registry import ToolSpec
+from dojoagents.memory.telemetry import skill_call, remember_read, SkillRef
+from hashlib import sha256
 from dojoagents.utils.fuzzy_match import fuzzy_find_and_replace
 from dojoagents.skills.manager import SkillManager
 
@@ -50,6 +52,15 @@ class SkillManagerTool:
         )
 
     async def handle_call(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = args.get("action")
+        command = action if action in ("list", "create", "edit", "patch", "delete", "write_file", "remove_file") else "unknown"
+        with skill_call("command", command=command) as metric:
+            result = await self._manage(args)
+            if not result.get("metadata", {}).get("ok"):
+                metric["status"] = "failed"
+            return result
+
+    async def _manage(self, args):
         action = args.get("action")
 
         if action == "list":
@@ -243,7 +254,19 @@ class SkillsListTool:
         )
 
     async def handle_call(self, args: dict[str, Any]) -> dict[str, Any]:
+        with skill_call("list") as metric:
+            result = await self._list(args, metric)
+            if not result.get("metadata", {}).get("ok"):
+                metric["status"] = "failed"
+            return result
+
+    async def _list(self, args, metric):
         try:
+            if self.skill_manager.catalog is not None:
+                await self.skill_manager.validate_skills()
+                entries = [{"name": entry.name, "description": entry.description, "resources": list(getattr(entry, "resource_ids", ()))} for entry in self.skill_manager.visible()]
+                metric["count"] = len(entries)
+                return {"content": json.dumps(entries, ensure_ascii=False), "metadata": {"ok": True}}
             skills_data = []
             seen_skills = set()
             for root in self.skill_manager.skill_dirs:
@@ -266,6 +289,7 @@ class SkillsListTool:
                     except Exception:
                         continue
 
+            metric["count"] = len(skills_data)
             return {"content": json.dumps(skills_data, indent=2, ensure_ascii=False), "metadata": {"ok": True}}
         except Exception as e:
             return {"content": f"Failed to list skills: {e}", "metadata": {"ok": False}}
@@ -281,7 +305,10 @@ class SkillViewTool:
             description="View the detailed instructions and documentation of a specific skill by name.",
             parameters={
                 "type": "object",
-                "properties": {"name": {"type": "string", "description": "The exact name of the skill to view (e.g. 'dojo-quant-analyst')."}},
+                "properties": {
+                    **({"resource_id": {"type": "string"}} if self.skill_manager.catalog is not None else {}),
+                    "name": {"type": "string", "description": "The exact name of the skill to view (e.g. 'dojo-quant-analyst')."},
+                },
                 "required": ["name"],
             },
             handler=self.handle_call,
@@ -289,7 +316,20 @@ class SkillViewTool:
 
     async def handle_call(self, args: dict[str, Any]) -> dict[str, Any]:
         name = args.get("name", "").strip()
-        if not name:
+        if self.skill_manager.catalog is not None:
+            content = await self.skill_manager.read_skill(name, args.get("resource_id", "main"))
+            return {"content": content or "Skill unavailable.", "metadata": {"ok": content is not None}}
+        with skill_call("read", reason="legacy") as metric:
+            result = await self._legacy_view(name)
+            if result["metadata"]["ok"]:
+                ref = SkillRef(sha256(name.encode()).hexdigest(), resource_id="main")
+                metric.update(skills=(ref,), call_id=remember_read(result["content"], ref), size_bytes=len(result["content"].encode()))
+            else:
+                metric.update(status="unavailable", reason="missing_or_denied")
+            return result
+
+    async def _legacy_view(self, name):
+        if not name or name in (".", "..") or Path(name).name != name or name in self.skill_manager.disabled_skills:
             return {"content": "Skill name is required.", "metadata": {"ok": False}}
 
         try:

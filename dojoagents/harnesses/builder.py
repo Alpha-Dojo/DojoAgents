@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Any, TypeVar
 
+from dojoagents.memory.interfaces import MemoryPolicySpec, HarnessMemoryProvider
+
 from .base import HarnessDescriptor
 from .capabilities import (
     ComponentSpec,
     FlowPolicySpec,
     HarnessCapabilities,
+    HistoryPolicy,
     IdentitySpec,
     MCPSourceSpec,
     MemoryProviderSpec,
@@ -58,6 +61,10 @@ class HarnessBuilder:
         self._skills: dict[str, SkillSourceSpec] = {}
         self._tools: dict[str, ToolProviderSpec] = {}
         self._mcp_sources: dict[str, MCPSourceSpec] = {}
+        self._skill_provider = self._skill_store = self._skill_evidence = None
+        self._memory_store = None
+        self._memory_policy: MemoryPolicySpec | None = None
+        self._history_policy: HistoryPolicy | None = None
         self._memories: dict[str, MemoryProviderSpec] = {}
         self._tool_transformers: dict[str, ToolTransformerSpec] = {}
         self._tool_authorizers: dict[str, ToolAuthorizerSpec] = {}
@@ -132,6 +139,51 @@ class HarnessBuilder:
 
     def add_mcp_source(self, spec: MCPSourceSpec) -> None:
         self._add(self._mcp_sources, spec, "MCP source")
+
+    def set_skill_provider(self, provider) -> None:
+        from dojoagents.memory.interfaces import HarnessSkillProvider
+
+        self._ensure_mutable()
+        if self._skill_provider is not None or not isinstance(provider, HarnessSkillProvider):
+            raise CapabilityConflictError("missing, duplicate or invalid skill provider")
+        self._skill_provider = provider
+
+    def set_skill_store(self, store, *, evidence=None) -> None:
+        """Bind a SkillReader or async adapter factory. The optional evidence reader is trusted host code."""
+        self._ensure_mutable()
+        if store is None or self._skill_store is not None:
+            raise CapabilityConflictError("missing or duplicate skill store")
+        self._skill_store, self._skill_evidence = store, evidence
+
+    def set_memory_provider(self, provider: HarnessMemoryProvider, *, version: str, rsi=None, current_items=None) -> None:
+        """Register domain policy independently of persistence and scheduling."""
+        if not isinstance(provider, HarnessMemoryProvider):
+            raise TypeError("expected a HarnessMemoryProvider")
+        self.set_memory_policy(MemoryPolicySpec(self.descriptor.id, version, provider, rsi, current_items))
+
+    def set_memory_store(self, store) -> None:
+        """Bind an adapter or factory for MemoryManager.compose.
+
+        Local dispatch requires DispatchStore. Managed readers implement MemoryReader.
+        KnowledgeStore.current_items supplies the RSI adapter unless explicitly overridden.
+        """
+        self._ensure_mutable()
+        if store is None or self._memory_store is not None:
+            raise CapabilityConflictError("missing or duplicate memory store")
+        self._memory_store = store
+
+    def set_history_policy(self, policy: HistoryPolicy) -> None:
+        """Optionally project session history before a canonical turn begins."""
+        self._ensure_mutable()
+        if self._history_policy is not None or not callable(getattr(policy, "project", None)):
+            raise CapabilityConflictError("missing, duplicate or invalid history policy")
+        self._history_policy = policy
+
+    def set_memory_policy(self, spec: MemoryPolicySpec) -> None:
+        self._ensure_mutable()
+        if self._memory_policy is not None or spec.harness_id != self.descriptor.id:
+            raise CapabilityConflictError("duplicate or mismatched memory policy")
+        self._memory_policy = spec
 
     def add_memory_provider(self, spec: MemoryProviderSpec) -> None:
         self._add(self._memories, spec, "memory provider")
@@ -239,6 +291,12 @@ class HarnessBuilder:
             skills=self._ordered(self._skills),
             tools=self._ordered(self._tools),
             mcp_sources=self._ordered(self._mcp_sources),
+            memory_policy=self._memory_policy,
+            history_policy=self._history_policy,
+            memory_store=self._memory_store,
+            skill_store=self._skill_store,
+            skill_provider=self._skill_provider,
+            skill_evidence=self._skill_evidence,
             memories=self._ordered(self._memories),
             tool_transformers=self._ordered(self._tool_transformers),
             tool_authorizers=self._ordered(self._tool_authorizers),

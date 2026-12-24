@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dojoagents.sessions.models import SessionPrincipal
+from dojoagents.memory.interfaces.contracts import Source
 
 
 @dataclass(frozen=True)
@@ -24,8 +25,13 @@ class ChatRequest:
     metadata: dict[str, Any] = field(default_factory=dict)
     principal: SessionPrincipal | None = None
     context: dict[str, Any] = field(default_factory=dict)
+    memory_source: Source | None = None
+    # Trusted host capability. Never populate from user metadata.
+    allow_native_search: bool = False
 
     def __post_init__(self) -> None:
+        if self.memory_source is not None and not isinstance(self.memory_source, Source):
+            raise TypeError("memory source must come from the trusted host")
         if not self.session_id.strip():
             raise ValueError("session_id must not be blank")
         principal = self.principal

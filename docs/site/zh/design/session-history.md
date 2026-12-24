@@ -11,6 +11,27 @@ DojoAgents 将 session 作为 agent runtime 的一部分管理，而不是交给
 - 让 memory 与 session 历史同步，但不把 exact transcript 混进 memory 存储。
 - 让 dashboard 和导出功能复用同一套 runtime session 能力。
 
+## 持久化会话的历史回放
+
+使用 `SessionService` 的 Harness 可以在 `configure` 时调用一次 `builder.set_history_policy(policy)`。未注册时沿用原有回放行为。以下示例仅适合已知没有工具消息的纯文本应用。
+
+```python
+class LastExchange:
+    async def project(self, *, principal, session_id, messages):
+        return messages[-2:]
+
+
+builder.set_history_policy(LastExchange())
+```
+
+SDK 按顺序读完历史分页后，将已提交的可见消息以元组传入 `HistoryPolicy.project`。策略应只读访问记录，返回同一会话的可见记录序列。需要改写时使用 `dataclasses.replace`。包含工具调用的会话需要一起保留或移除配对的调用和结果。
+
+策略返回空序列时，模型不会收到请求元数据中的备用历史。策略抛错或返回跨会话、内部、未提交记录时，本次调用在模型请求前失败。消息序号仍按原记录分配。恢复中的待提交消息单独处理。使用 `MemoryDispatch` 的会话继续走独立的记忆读取流程。
+
+## 工具停止与终态
+
+在持久化会话中，工具保护触发停止前，SDK 先结束已执行工具的账本记录。宿主可在构造 `ChatRequest` 时设置 `metadata["_fail_on_tool_guardrail"] = True`，将保护停止记为失败并发出一次 `agent_tool_guardrail_halted` 错误，调用方会收到 `GuardrailHaltException`。默认保留带 `stopped="guardrail_halt"` 的响应。失去租约时，当前执行者停止写入并向上传播 `SessionLeaseLostError`。
+
 ## 存储结构
 
 默认 session 根目录：

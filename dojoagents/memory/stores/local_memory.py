@@ -6,8 +6,8 @@ from typing import Any
 import anyio
 
 from dojoagents.logging import LOGGER
-from dojoagents.memory.file_io import atomic_write_text, read_text_if_present
-from dojoagents.memory.path_names import bounded_session_name
+from dojoagents.memory.stores.file_io import atomic_write_text, read_text_if_present
+from dojoagents.memory.stores.path_names import bounded_session_name
 
 
 class LocalMemoryProvider:
@@ -85,4 +85,3 @@ class LocalMemoryProvider:
             suffix=".txt",
         )
         return self.memory_dir / filename
-

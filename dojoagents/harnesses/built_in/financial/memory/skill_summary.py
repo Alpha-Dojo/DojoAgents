@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import anyio
 
-from dojoagents.memory.file_io import atomic_write_text
-from dojoagents.memory.path_names import (
+from dojoagents.memory.stores.file_io import atomic_write_text
+from dojoagents.memory.telemetry import SkillRef, skill_call
+from dojoagents.memory.stores.path_names import (
     SESSION_HASH_LENGTH,
     SESSION_PATH_COMPONENT_MAX_LENGTH,
     bounded_session_name,
     slug_session_id,
 )
-
 
 GENERATED_SKILL_NAME_MAX_LENGTH = SESSION_PATH_COMPONENT_MAX_LENGTH
 
@@ -67,7 +68,9 @@ class SkillSummaryMemoryProvider:
             "## Session Summary\n\n"
             f"{text}\n"
         )
-        await atomic_write_text(skill_dir / "SKILL.md", skill)
+        with skill_call("generate", dispatch="legacy", reason="session_summary", session_id=self.session_id) as metric:
+            await atomic_write_text(skill_dir / "SKILL.md", skill)
+            metric["skills"] = (SkillRef(sha256(skill_name.encode()).hexdigest()),)
 
     async def shutdown(self) -> None:
         return None

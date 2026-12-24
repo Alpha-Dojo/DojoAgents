@@ -329,9 +329,11 @@ async def test_local_catalog_bypasses_discovery_and_cache(tmp_path, monkeypatch)
 
 
 @pytest.mark.anyio
-async def test_bedrock_local_metadata_retains_supported_modalities(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["bedrock", "bedrock_search"])
+async def test_bedrock_local_metadata_retains_supported_modalities(tmp_path, monkeypatch, provider):
     registry = ModelContextRegistry(tmp_path / "limits.json")
     monkeypatch.setattr(registry, "_retrieve_openrouter_info", lambda *args: pytest.fail("unexpected discovery"))
     local = LLMProviderConfig(model="x", context_window=64000, context_lookup_mode="local", input_modalities=("text", "image"))
-    assert await registry.resolve_info("bedrock", local) == ModelContextInfo(context_window=64000, input_modalities=("text",))
+    assert await registry.resolve_info(provider, local) == ModelContextInfo(context_window=64000, input_modalities=("text", "image"))
+    assert (await registry.resolve_info(provider, LLMProviderConfig(model="x", input_modalities=("image",)))).input_modalities == ("text", "image")
     assert await registry.resolve_info("bedrock", LLMProviderConfig(model="x")) == ModelContextInfo(context_window=128000, input_modalities=("text",))

@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from dojoagents.config import get_provider_defaults
+from dojoagents.config import BEDROCK_DEFAULTS, get_provider_defaults
+from dojoagents.config.bedrock import bedrock_input_modalities
 from dojoagents.config.models import LLMProviderConfig
 from dojoagents.logging import LOGGER
 
@@ -388,12 +389,14 @@ class ModelContextRegistry:
     ) -> ModelContextInfo:
         model_id = provider_cfg.model
         defaults = get_provider_defaults(provider_name)
-        if provider_cfg.context_lookup_mode == "local":
-            if type(provider_cfg.context_window) is not int or provider_cfg.context_window <= 0:
-                raise ValueError("Local model metadata requires a positive context window")
-            return ModelContextInfo(context_window=provider_cfg.context_window, input_modalities=defaults.input_modalities or provider_cfg.input_modalities)
-        if defaults.local_context_window:
-            return ModelContextInfo(context_window=provider_cfg.context_window or defaults.local_context_window, input_modalities=defaults.input_modalities)
+        local = provider_cfg.context_lookup_mode == "local"
+        if local and (type(provider_cfg.context_window) is not int or provider_cfg.context_window <= 0):
+            raise ValueError("Local model metadata requires a positive context window")
+        if local or defaults.local_context_window:
+            modalities = defaults.input_modalities or provider_cfg.input_modalities
+            if defaults is BEDROCK_DEFAULTS:
+                modalities = bedrock_input_modalities(provider_cfg.input_modalities)
+            return ModelContextInfo(context_window=provider_cfg.context_window or defaults.local_context_window, input_modalities=modalities)
         openrouter_info = await self._retrieve_openrouter_info(provider_cfg, provider_name)
         if provider_cfg.context_window and provider_cfg.context_window > 0:
             override = int(provider_cfg.context_window)

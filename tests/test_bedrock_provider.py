@@ -181,8 +181,12 @@ async def test_haiku_empty_input_is_scoped_to_the_declared_tool(monkeypatch, mod
         {"name": "list", "parameters": {"type": "object", "properties": {}, "required": []}},
     ]
     frames = [
-        START, *tool_block(0, "echo", ""), *tool_block(1, "lookup", "", '{"id":', "42}"), *tool_block(2, "list", ""),
-        {"messageStop": {"stopReason": "tool_use"}}, {"metadata": {"usage": USAGE}},
+        START,
+        *tool_block(0, "echo", ""),
+        *tool_block(1, "lookup", "", '{"id":', "42}"),
+        *tool_block(2, "list", ""),
+        {"messageStop": {"stopReason": "tool_use"}},
+        {"metadata": {"usage": USAGE}},
     ]
     client.converse_stream.return_value = {"stream": (e for e in frames)}
     result = await provider(model).chat(USER, tools, model=model, stream=True)
@@ -336,6 +340,7 @@ async def test_cancel_during_blocking_sdk_read_returns_promptly(monkeypatch, pha
     client.converse.side_effect = blocked_call
     client.converse_stream.side_effect = blocked_call
     if phase == "stream_read":
+
         def frames():
             yield START
             started.set()
@@ -526,7 +531,7 @@ def test_provider_defaults_are_isolated():
     from dojoagents.config.bedrock import DEFAULTS
 
     assert get_provider_defaults("bedrock") is DEFAULTS
-    assert (DEFAULTS.max_retries, DEFAULTS.strict_selection, DEFAULTS.local_context_window, DEFAULTS.input_modalities) == (0, True, 128000, ("text",))
+    assert (DEFAULTS.max_retries, DEFAULTS.strict_selection, DEFAULTS.local_context_window, DEFAULTS.input_modalities) == (0, True, 128000, ())
     for name in ("openai", "gemini", "custom"):
         defaults = get_provider_defaults(name)
         assert (defaults.max_retries, defaults.strict_selection, defaults.local_context_window, defaults.input_modalities) == (5, False, None, ())
@@ -540,3 +545,46 @@ def test_default_resolution_keeps_compatible_provider_defaults():
         name, cfg = resolve_provider_config(llm, selected)
         assert (name, cfg.api_key, cfg.max_retries) == ("custom", "wide", 5)
     assert resolve_provider_config(llm, "custom:one")[1].api_key == "scoped"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_converse_inline_image_and_text_order(monkeypatch, stream):
+    from dojoagents.agent.multimodal import openai_content_to_strands_blocks
+
+    model = provider()
+    content = [{"type": "text", "text": "before"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}, {"type": "text", "text": "after"}]
+    blocks = openai_content_to_strands_blocks(content)
+    history = model.prepare_strands_messages([{"role": "user", "content": blocks}], "system")
+    client = Mock()
+    client.converse_stream.return_value = {"stream": (event for event in [START, TEXT, END, {"messageStop": {"stopReason": "end_turn"}}, {"metadata": {"usage": USAGE}}])}
+    client.converse.return_value = {"output": {"message": {"content": [{"text": "ok"}]}}, "stopReason": "end_turn", "usage": USAGE}
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    result = await model.chat(history, TOOLS, model=LUNA, stream=stream)
+    assert result.content == "ok"
+    request = (client.converse_stream if stream else client.converse).call_args.kwargs
+    assert request["messages"] == [{"role": "user", "content": [{"text": "before"}, {"image": {"format": "png", "source": {"bytes": b"abc"}}}, {"text": "after"}]}]
+    assert br._request([{"role": "user", "content": content}], [], LUNA)["messages"] == request["messages"]
+
+
+@pytest.mark.parametrize(
+    "role,block",
+    [
+        ("assistant", {"image": {"format": "jpeg", "source": {"bytes": b"abc"}}}),
+        ("user", {"image": {"format": "png", "source": {"location": {"type": "https://example.org/a"}}}}),
+        ("user", {"image": {"format": "svg", "source": {"bytes": b"abc"}}}),
+        ("user", {"type": "image_url", "image_url": {"url": "data:image/png;base64,!invalid!"}}),
+    ],
+)
+def test_converse_invalid_image_rejected(role, block):
+    with pytest.raises(br.BedrockError):
+        br._request([{"role": role, "content": [block]}], [], LUNA)
+
+
+def test_converse_image_limits():
+    image = {"image": {"format": "png", "source": {"bytes": b"x"}}}
+    with pytest.raises(br.BedrockError):
+        br._request([{"role": "user", "content": [image] * 21}], [], LUNA)
+    image["image"]["source"]["bytes"] *= br.CONVERSE_MAX_IMAGE_BYTES + 1
+    with pytest.raises(br.BedrockError):
+        br._request([{"role": "user", "content": [image]}], [], LUNA)

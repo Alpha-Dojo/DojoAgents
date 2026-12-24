@@ -55,7 +55,7 @@ export interface SettingsFormState {
       debug: boolean;
     };
   };
-  memory: { provider: string; generated_skill_dir: string };
+  memory: { mode?: string; extract?: boolean; recall?: boolean; provider: string; generated_skill_dir: string };
   skills: {
     dir: string;
     generated_skill_dir: string;

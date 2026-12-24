@@ -16,6 +16,20 @@ from dojoagents.agent.providers import OpenAICompatibleProvider
 from dojoagents.agent.telemetry import bind_run_id
 
 
+@pytest.fixture(autouse=True)
+def capture_provider_logs(caplog):
+    # dojoagents.logging deliberately does not propagate to pytest's root handler.
+    logger = providers.LOGGER
+    if logger.propagate:
+        yield
+        return
+    logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+
+
 @pytest.fixture
 def transport_client(monkeypatch):
     clients, requests = [], []

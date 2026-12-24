@@ -399,6 +399,9 @@ class MeteredLLMProvider:
             )
         )
         metadata = kwargs.get("metadata")
+        if provider_name in ("gemini_search", "bedrock_search") and "_dojo_search_enabled" not in (metadata or {}):
+            # Compression, planning and other auxiliary invocations.
+            kwargs["metadata"] = {**(metadata or {}), "_dojo_search_enabled": False}
         pending = (
             collector.begin_invocation(
                 provider=provider_name,
@@ -425,6 +428,7 @@ class MeteredLLMProvider:
                 failed_usage = getattr(exc, "provider_usage", None)
                 if not isinstance(failed_usage, dict):
                     failed_usage = None
+                details = getattr(pending, "model_request", None) or {}
                 # Cancellation metadata is part of the durable usage ledger.
                 # Shield only this bounded write so the provider operation
                 # itself remains promptly cancellable.
@@ -453,6 +457,10 @@ class MeteredLLMProvider:
                         provider=provider_name,
                         started_at=started_at.timestamp(),
                         usage=failed_usage,
+                        native_search=details.get("native_search"),
+                        ttft_ms=details.get("ttft_ms"),
+                        ttfc_ms=details.get("ttfc_ms"),
+                        decode_ms=details.get("decode_ms"),
                         request_ms=max(0, int((time.perf_counter() - started) * 1000)),
                         status=("cancelled" if cancelled else "failed"),
                         error_code=type(exc).__name__,
@@ -461,6 +469,11 @@ class MeteredLLMProvider:
             raise
         finally:
             active_invocation.reset(token)
+        result_meta = getattr(result, "metadata", None)
+        if pending is not None and isinstance(metadata, dict) and "_dojo_context_bridge" in metadata and not (isinstance(result_meta, dict) and result_meta.get("error")):
+            from dojoagents.memory.telemetry import model_response
+
+            model_response(messages, pending.invocation_id)
         if collector is not None:
             await collector.record(
                 provider=provider_name,

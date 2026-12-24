@@ -192,6 +192,44 @@ Once the dashboard is live, click on the Settings icon. DojoAgents features a co
 - **Secure Storage**: All API keys and endpoint settings entered in the UI are securely written to your local ~/.dojo/agents.yaml file.
 
 
+### Provider-hosted search in the Python SDK
+
+Add a named provider to the existing `llm_provider.providers` mapping in `~/.dojo/agents.yaml`. Keep ordinary models under their existing names. Select a full `provider:model` key when a model appears under multiple providers.
+
+```yaml
+llm_provider:
+  providers:
+    bedrock_search:
+      model: global.openai.gpt-5.6-terra
+      api_key_env: AWS_BEARER_TOKEN_BEDROCK
+      options:
+        region: us-east-1
+        external_web_access: false
+    gemini_search:
+      model: gemini-3.8-flash
+      api_key_env: GEMINI_API_KEY
+```
+
+Check account access to the example models before use. Bedrock search uses Runtime Responses in us-east-1, us-east-2 or us-west-2. With external access disabled, AWS can still search its index and fetch cached pages. Gemini uses the Developer API and requires a model supporting mixed tools for local functions. Both adapters disable automatic HTTP retries.
+
+```python
+from dojoagents.agent.provider_factory import build_llm_provider
+from dojoagents.config.loader import resolve_provider_config
+
+async def search(config, selection, question):
+    name, cfg = resolve_provider_config(config.llm_provider, selection)
+    if name not in {"bedrock_search", "gemini_search"}:
+        raise ValueError("Select a search provider")
+    provider = build_llm_provider(name, cfg)
+    return await provider.chat(
+        [{"role": "user", "content": question}], [], model=cfg.model, metadata={}
+    )
+```
+
+Direct calls opt in by selecting the search provider. Pass the same private metadata dictionary across local function continuations within a run. Discard it afterwards. Read `result.metadata["native_search"]` for observed search evidence and citations. The model may answer without searching.
+
+For AgentLoop, the trusted host must set `ChatRequest(..., allow_native_search=True)`. Enable this only where external retrieval is permitted. Gemini also requires `metadata={"persist_session": False}`. Use a transient consumer that displays the original answer, links and any `search_suggestions` according to [Google’s grounding terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search). Keep these results out of persistent event sinks and memory extraction. Bedrock citations are included in the final event and stored turn.
+
 ## 🧠 Core Architecture
 
 As illustrated in the diagram above, DojoAgents is engineered for scale, deep contextual reasoning, and absolute privacy.

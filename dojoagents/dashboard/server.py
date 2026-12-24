@@ -12,6 +12,7 @@ from typing import Any
 
 from dojoagents.dashboard.routers import (
     chat_sessions,
+    memory,
     dojo_core,
     dojo_folio,
     dojo_mesh,
@@ -389,6 +390,12 @@ def create_app(  # noqa: C901
                     raise RuntimeError("embedded Dashboard Runtime requires Dashboard app services")
                 runtime = await create_embedded_runtime(store, services)
             app.state.runtime = runtime
+            from dojoagents.memory.jobs import ScopedWorker
+            from dojoagents.memory.scheduler import LocalScheduler
+
+            worker = getattr(getattr(runtime, "agent", None), "memory_sync_worker", None)
+            if owns_runtime and isinstance(worker, ScopedWorker):
+                await service_tasks.start(LocalScheduler(worker, SessionPrincipal("local")).run)
             try:
                 yield
             finally:
@@ -439,6 +446,7 @@ def create_app(  # noqa: C901
         model_options.router,
         sectors.router,
         chat_sessions.router,
+        memory.router,
     ):
         app.include_router(router, prefix="/api/v1")
 
@@ -522,6 +530,7 @@ def create_app(  # noqa: C901
         merged = _deep_merge(current_raw, payload)
         _replace_provider_headers(merged, payload)
         restart_paths = (
+            ("memory",),
             ("tools", "web"),
             ("harness",),
             ("sessions", "store"),

@@ -20,8 +20,7 @@ from dojoagents.cron.jobs import JobStore
 from dojoagents.dojo_extensions.registry import DojoExtensionRegistry
 from dojoagents.dojo_extensions.research import DojoResearchExtension
 from dojoagents.memory.manager import MemoryManager
-from dojoagents.memory.skill_summary import SkillSummaryMemoryProvider
-from dojoagents.skills.manager import SkillManager
+from dojoagents.memory.skill_manager import SkillManager
 from dojoagents.tools.executor import ToolExecutor
 from dojoagents.tools.registry import ToolRegistry
 from dojoagents.tools.sandbox import SandboxPolicy
@@ -124,6 +123,16 @@ class Runtime:
     service_bindings: Mapping[str, Any] | None = None
     state: str = "legacy"
     _legacy_surfaces: dict[str, Any] | None = None
+
+    @property
+    def skill_lifecycle(self):
+        """Skill management API. Only available with an explicitly scoped runtime."""
+        return self.agent.skill_manager.lifecycle if self.agent is not None else None
+
+    @property
+    def memory_store(self):
+        """Resolved adapter after startup. Managed hosts may own storage entirely."""
+        return self.agent.memory_manager.store if self.agent is not None else None
 
     @classmethod
     def compose(
@@ -295,8 +304,6 @@ class Runtime:
         from dojoagents.harnesses.decisions import ToolControlDecision
         from dojoagents.harnesses.runtime import HarnessRuntime
         from dojoagents.memory.manager import MemoryManager
-        from dojoagents.sessions.memory_sync import SessionMemorySyncWorker
-        from dojoagents.skills.manager import SkillManager
         from dojoagents.tools.executor import ToolExecutor
         from dojoagents.tools.artifacts import ToolResultArtifactStore
         from dojoagents.tools.mcp_tool import discover_and_register_mcp_tools
@@ -358,25 +365,24 @@ class Runtime:
             # (no separate artificial 3/8 recovery cap that truncates unfinished tasks).
             max_recovery_turns=max(0, self.config.agent.max_iterations - 1),
         )
-        memory = MemoryManager()
-        for memory_spec in self.capabilities.memories:
-            provider = memory_spec.provider
-            if callable(provider):
-                provider = provider(self.harness_runtime_context)
-                if inspect.isawaitable(provider):
-                    provider = await provider
-            if provider is not None:
-                memory.add_provider(provider)
+        scoped = self.config.memory.mode == "scoped"
+        from dojoagents.memory.inference import RuntimeExtractionModel
 
-        skill_dirs = [spec.provider for spec in self.capabilities.skills if isinstance(spec.provider, (str, Path))]
-        skills = SkillManager(
-            skill_dirs=skill_dirs,
-            disabled_skills=self.config.skills.disabled,
-            platform_disabled=self.config.skills.platform_disabled,
-            loaded_tools=[tool.name for tool in registry.all()],
-            enable_cache=self.config.agent.enable_skill_cache,
-            lazy_skills=self.config.agent.lazy_skills,
+        # Resolve at consumption time, including on CLI replay after restart.
+        def current_model():
+            return self.agent.llm_provider, self.agent.config.model
+
+        extraction_model = RuntimeExtractionModel(current_model)
+        memory, memory_worker = await MemoryManager.compose(
+            self.config,
+            self.capabilities,
+            self.harness_runtime_context,
+            self.session_service,
+            extraction_model=extraction_model,
         )
+        from dojoagents.memory.skill_manager import build_skill_manager
+
+        skills = build_skill_manager(self.config, self.capabilities.skills, registry, scoped=scoped)
         from dojoagents.tools.skill_manage import SkillsListTool, SkillViewTool
 
         for spec in (SkillsListTool(skills).get_tool_spec(), SkillViewTool(skills).get_tool_spec()):
@@ -485,8 +491,18 @@ class Runtime:
         else:
             llm_provider = build_llm_provider(provider_name, provider_cfg)
             model = self.config.agent.model or provider_cfg.model
+        if scoped:
+            from dojoagents.memory.skill_lifecycle import compose_skills
+
+            skills.loaded_tools = {tool.name for tool in registry.all()}
+            skills.lifecycle = await compose_skills(
+                self.config.memory,
+                self.capabilities,
+                self.harness_runtime_context,
+                memory_worker,
+                RuntimeExtractionModel(current_model, timeout_seconds=90, skill=True),
+            )
         agent_config = replace(self.config.agent, model=model or "unconfigured")
-        memory_worker = SessionMemorySyncWorker(self.session_service, memory) if self.config.sessions.sync_memory else None
         self.agent = AgentLoop(
             llm_provider=llm_provider,
             tool_executor=ToolExecutor(
@@ -507,7 +523,7 @@ class Runtime:
             harness_descriptor=self.capabilities.descriptor,
             harness_runtime=harness_runtime,
             memory_sync_worker=memory_worker,
-            chat_cache=self.chat_cache,
+            chat_cache=None if scoped else self.chat_cache,
             token_ledger_root=(str(Path(self.config.sessions.store.options["root"]).expanduser() / "_token_ledger") if self.config.sessions.store.options.get("root") else None),
         )
         return self.agent
@@ -519,6 +535,8 @@ class Runtime:
     @classmethod
     def from_config_store(cls, store: ConfigStore) -> "Runtime":
         config = store.snapshot()
+        if config.memory.mode == "scoped" or config.memory.dispatch == "managed":
+            raise ValueError("scoped or managed memory requires await Runtime.create(store)")
         from dojoagents.harnesses.context import HarnessBuildContext
         from dojoagents.harnesses.loader import HarnessLoader
 
@@ -753,8 +771,8 @@ class Runtime:
                 bool(getattr(provider_cfg, "api_key", None) or getattr(provider_cfg, "api_key_env", None)),
             )
         memory = MemoryManager()
-        if config.memory.provider == "skill_summary":
-            memory.add_provider(SkillSummaryMemoryProvider(config.memory.generated_skill_dir))
+        if legacy_contributions.memory_provider is not None:
+            memory.add_provider(legacy_contributions.memory_provider)
 
         sessions = DojoAgentSessionManager(
             root=config.sessions.root,

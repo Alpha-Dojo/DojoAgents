@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dojoagents"
-version = "0.2.15"
+version = "0.2.16"
 authors = [
     {name = "Alpha-Dojo"},
 ]
