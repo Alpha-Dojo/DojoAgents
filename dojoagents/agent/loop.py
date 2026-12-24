@@ -107,6 +107,8 @@ def _base_url_origin(value: str) -> str:
 
 
 class GuardrailHaltException(Exception):
+    PUBLIC_MESSAGE = "Tool execution stopped before a final answer was available."
+
     def __init__(self, message: str, stopped_reason: str):
         super().__init__(message)
         self.message = message
@@ -776,6 +778,7 @@ class AgentLoop:
                 raise RuntimeError("canonical sessions require a harness descriptor")
             from dojoagents.agent.session_run import CanonicalAgentRun
 
+            capabilities = getattr(self.harness_runtime, "capabilities", None)
             canonical_run = await CanonicalAgentRun.begin(
                 self.session_service,
                 request,
@@ -783,6 +786,7 @@ class AgentLoop:
                 model=self.config.model or "unconfigured",
                 agent_id="dojo-agent",
                 event_sink=event_sink,
+                history_policy=getattr(capabilities, "history_policy", None),
                 memory_sync_worker=self.memory_sync_worker,
                 task_group=task_group,
                 owner_cancel_scope=owner_cancel_scope,
@@ -1110,6 +1114,7 @@ class AgentLoop:
             "channel": request.channel,
             "_dojo_task_group": request.metadata.get("_dojo_task_group"),
         }
+        fail_on_halt = canonical_run is not None and request.metadata.get("_fail_on_tool_guardrail") is True
         prepared_tool_call_ids: set[str] = set()
         tool_ledger = canonical_run if canonical_run is not None else request.metadata.get("_agent_tool_ledger")
 
@@ -1900,7 +1905,15 @@ class AgentLoop:
 
         # Define after tool call hook for guardrails
         async def check_guardrails_after(event: AfterToolCallEvent) -> None:
+            # Strands can re-enter this hook with a synthetic failure after a hook raised.
+            if isinstance(event.exception, (SessionLeaseLostError, GuardrailHaltException)):
+                raise event.exception
             if not event.tool_use or not event.result:
+                return
+            call_id = event.tool_use.get("toolUseId") or event.tool_use.get("id")
+            durable_call_id = str(call_id or "")
+            if canonical_run is not None and (event.cancel_message is not None or durable_call_id not in prepared_tool_call_ids):
+                # A denied or duplicate call did not execute and cannot finish the original.
                 return
             tool_name = event.tool_use.get("name")
             args = event.tool_use.get("input") or {}
@@ -1949,10 +1962,9 @@ class AgentLoop:
                     # Replace result with analyst summary
                     event.result["content"] = [{"type": "text", "text": data_results[0]}]
 
+            decision = None
             if self.config.enable_guardrails:
                 decision = self.guardrails.after_call(tool_name, args, raw_result, failed=is_failed)
-                if decision.should_halt:
-                    raise GuardrailHaltException(decision.message, "guardrail_halt")
                 if decision.action == ToolGuardrailAction.WARN:
                     from dojoagents.agent.guardrails import append_toolguard_guidance
 
@@ -1960,7 +1972,6 @@ class AgentLoop:
                     event.result["content"] = [{"type": "text", "text": warned_content}]
 
             if event.tool_use:
-                call_id = event.tool_use.get("toolUseId") or event.tool_use.get("id")
                 matched_result = None
                 for index, result in enumerate(invocation_state.get("_dojo_tool_results", [])):
                     if result.call_id == call_id:
@@ -2004,7 +2015,6 @@ class AgentLoop:
                         )
                 tool_trace.append(trace_item)
                 harness_state.tool_trace = tool_trace
-                durable_call_id = str(call_id or "")
                 if tool_ledger is not None and durable_call_id in prepared_tool_call_ids:
                     await tool_ledger.finish_tool(
                         durable_call_id,
@@ -2012,6 +2022,8 @@ class AgentLoop:
                         not is_failed,
                     )
                     prepared_tool_call_ids.discard(durable_call_id)
+            if decision is not None and decision.should_halt:
+                raise GuardrailHaltException(decision.message, "guardrail_halt")
 
         hooks.append(check_guardrails_before)
         hooks.append(check_guardrails_after)
@@ -2109,15 +2121,18 @@ class AgentLoop:
                 cleaned = re.sub(r"<thought>.*?</thought>", "", cleaned, flags=re.DOTALL)
             return cleaned.strip()
 
+        async def _invoke_agent(prompt: Any, *, budget: Limits = limits) -> Any:
+            from strands.types.exceptions import EventLoopException
+
+            try:
+                return await agent.invoke_async(prompt=prompt, invocation_state=invocation_state, limits=budget)
+            except EventLoopException as exc:
+                # Preserve fencing and guardrail signals on initial and recovery calls.
+                if isinstance(exc.__cause__, (SessionLeaseLostError, GuardrailHaltException)):
+                    raise exc.__cause__
+                raise
+
         try:
-
-            async def _invoke_agent(prompt: Any) -> Any:
-                return await agent.invoke_async(
-                    prompt=prompt,
-                    invocation_state=invocation_state,
-                    limits=limits,
-                )
-
             result = await _invoke_agent(user_prompt)
             response_text = _scrub_response_text(str(result).strip())
             iterations = result.metrics.cycle_count if result.metrics else 1
@@ -2156,18 +2171,11 @@ class AgentLoop:
             if not response_text and stopped_reason != "iteration_limit" and last_assistant_turn_empty(agent.messages):
                 response_text = empty_assistant_user_message(locale)
                 stopped_reason = "empty_assistant"
-        except Exception as e:
-            target_exc = e
-            from strands.types.exceptions import EventLoopException
-
-            if isinstance(e, EventLoopException) and isinstance(e.__cause__, GuardrailHaltException):
-                target_exc = e.__cause__
-
-            if isinstance(target_exc, GuardrailHaltException):
-                ghe = target_exc
-                response_text = ghe.message
+        except Exception as exc:
+            if isinstance(exc, GuardrailHaltException):
+                response_text = exc.message
                 iterations = len(agent.messages) // 2 or 1
-                stopped_reason = ghe.stopped_reason
+                stopped_reason = exc.stopped_reason
                 response_text = self._run_exit_hooks(response_text, request, agent.messages, completed=False)
                 if stopped_reason == "guardrail_halt":
                     if not response_text.startswith("Blocked"):
@@ -2183,6 +2191,8 @@ class AgentLoop:
                     "session_tokens": token_state.snapshot(),
                 }
                 apply_turn_usage(metadata)
+                if stopped_reason == "guardrail_halt" and fail_on_halt:
+                    raise GuardrailHaltException(GuardrailHaltException.PUBLIC_MESSAGE, stopped_reason) from exc
                 return _AgentTurnResult(
                     AgentResponse(
                         content=response_text,
@@ -2193,7 +2203,7 @@ class AgentLoop:
                 )
             else:
                 if event_sink is not None and canonical_run is None:
-                    event_sink.error(str(target_exc))
+                    event_sink.error(str(exc))
                 raise
 
         # Flush think scrubber if needed
@@ -2254,11 +2264,7 @@ class AgentLoop:
                     # Fresh turn budget per recovery so a long first invoke cannot starve
                     # the remaining workflow (web_search loops, write_session_file, etc.).
                     recovery_limits = Limits(turns=self.config.max_iterations)
-                    result = await agent.invoke_async(
-                        prompt=decision.recovery_prompt,
-                        invocation_state=invocation_state,
-                        limits=recovery_limits,
-                    )
+                    result = await _invoke_agent(decision.recovery_prompt, budget=recovery_limits)
                 response_text = _scrub_response_text(str(result).strip())
                 turn_context.final_response = response_text
                 if result.metrics:
@@ -2337,12 +2343,12 @@ class AgentLoop:
                         "agent_recovery",
                         "agent_recovery.harness_progress",
                     ):
-                        result = await agent.invoke_async(
-                            prompt=recovery_prompt,
-                            invocation_state=invocation_state,
-                            limits=limits,
-                        )
+                        result = await _invoke_agent(recovery_prompt)
+                except SessionLeaseLostError:
+                    raise
                 except Exception as exc:
+                    if fail_on_halt and isinstance(exc, GuardrailHaltException) and exc.stopped_reason == "guardrail_halt":
+                        raise
                     LOGGER.exception(
                         "Harness recovery invoke failed for session_id=%s",
                         request.session_id,

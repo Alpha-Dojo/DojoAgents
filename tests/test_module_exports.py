@@ -121,6 +121,7 @@ class TestHarnessExports:
             "HarnessStateCodec",
             "HarnessTurnContext",
             "HarnessTurnState",
+            "HistoryPolicy",
             "InvalidHarnessError",
             "LifecycleManager",
             "MemoryPolicySpec",

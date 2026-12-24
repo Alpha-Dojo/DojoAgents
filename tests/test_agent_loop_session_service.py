@@ -8,7 +8,7 @@ import pytest
 from strands.types.exceptions import EventLoopException
 from unittest.mock import AsyncMock, patch
 
-from dojoagents.agent.loop import AgentLoop
+from dojoagents.agent.loop import AgentLoop, GuardrailHaltException
 from dojoagents.agent.events import AgentEventSink
 from dojoagents.agent.models import ChatRequest, LLMResult, ToolCall
 from dojoagents.agent.providers import ProviderReadTimeout, StaticLLMProvider
@@ -19,7 +19,7 @@ from dojoagents.config.models import (
     StoreProviderConfig,
 )
 from dojoagents.dojo_extensions.registry import DojoExtensionRegistry
-from dojoagents.harnesses.base import HarnessDescriptor
+from dojoagents.harnesses import CapabilityConflictError, HarnessBuilder, HarnessDescriptor, HarnessRuntime
 from dojoagents.memory.manager import MemoryManager
 from dojoagents.sessions.blobs.file import FileBlobStore
 from dojoagents.sessions.models import (
@@ -501,6 +501,82 @@ async def test_cancelled_before_tool_call_skips_durable_tool_finish(tmp_path):
     await service.shutdown()
 
 
+@pytest.fixture
+async def guarded_turn(tmp_path):
+    service = await _service(tmp_path)
+    provider = StaticLLMProvider([LLMResult("", [ToolCall("c1", "probe", {})]), LLMResult("recovered")])
+    loop = _loop(provider, service)
+    loop.config = replace(loop.config, enable_guardrails=True)
+    loop.guardrails.same_tool_failure_halt_after = 1
+    executed = []
+
+    async def probe(args):
+        executed.append(args)
+        return {"ok": False, "error": "private diagnostic"}
+
+    loop.tool_executor.registry.register(ToolSpec(name="probe", description="Probe", parameters={"type": "object"}, handler=probe))
+    request = ChatRequest("check", session_id="s1", principal=SessionPrincipal("alice"), metadata={"_fail_on_tool_guardrail": True})
+    try:
+        yield loop, service, provider, request, executed
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_guardrail_finishes_last_tool_before_terminal_event(guarded_turn, strict):
+    loop, service, provider, request, executed = guarded_turn
+    sink = AgentEventSink(run_id="r1", session_id="s1")
+    if strict:
+        with pytest.raises(GuardrailHaltException):
+            await loop.run(request, event_sink=sink)
+    else:
+        response = await loop.run(replace(request, metadata={}), event_sink=sink)
+        assert response.metadata["stopped"] == "guardrail_halt"
+    assert executed == [{}] and len(provider.calls) == 1
+    (row,) = await service.load_run_tools(request.principal, "r1")
+    assert row.state == "failed" and row.finished_at is not None
+    run = await service.get_run(request.principal, "r1")
+    turns = await service.turns(request.principal, "s1", TurnQuery())
+    events = await service.read_events(request.principal, "r1", after_seq=0, limit=100)
+    terminal = [e.event_type for e in events.items if e.event_type in {"done", "error"}]
+    if strict:
+        assert run.status == "failed" and not turns.items and terminal == ["error"]
+        assert run.error["code"] == "agent_tool_guardrail_halted"
+        assert "private diagnostic" not in str(run.error)
+    else:
+        assert run.status == "completed" and len(turns.items) == 1 and terminal == ["done"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("same_batch", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+async def test_duplicate_tool_rejection_does_not_count_as_second_failure(guarded_turn, same_batch, strict):
+    loop, service, _, request, executed = guarded_turn
+    if not strict:
+        request = replace(request, metadata={})
+    loop.guardrails.same_tool_failure_halt_after = 2
+    call = ToolCall("c1", "probe", {})
+    batches = [[call, call]] if same_batch else [[call], [call]]
+    loop.llm_provider = StaticLLMProvider([LLMResult("", batch) for batch in batches] + [LLMResult("recovered")])
+    response = await loop.run(request, event_sink=AgentEventSink(run_id="r1", session_id="s1"))
+    assert response.content == "recovered" and executed == [{}]
+    (row,) = await service.load_run_tools(request.principal, "r1")
+    assert row.state == "failed"
+
+
+@pytest.mark.anyio
+async def test_lease_lost_while_finishing_tool_prevents_retry_and_commit(guarded_turn):
+    loop, service, provider, request, executed = guarded_turn
+    loop.guardrails.same_tool_failure_halt_after = 2
+    with patch.object(service, "finish_run_tool", side_effect=SessionLeaseLostError("fenced")) as finish:
+        with pytest.raises(SessionLeaseLostError):
+            await loop.run(request, event_sink=AgentEventSink(run_id="r1", session_id="s1"))
+    assert finish.await_count == 1 and executed == [{}] and len(provider.calls) == 1
+    assert (await service.get_run(request.principal, "r1")).status == "running"
+    assert not (await service.turns(request.principal, "s1", TurnQuery())).items
+
+
 @pytest.mark.asyncio
 async def test_durable_history_replaces_empty_request_history(tmp_path):
     service = await _service(tmp_path)
@@ -528,6 +604,59 @@ async def test_durable_history_replaces_empty_request_history(tmp_path):
 
     assert any(message.get("role") == "assistant" and message.get("content") == "first reply" for message in provider.calls[1]["messages"])
     await service.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["default", "project", "empty", "error", "foreign", "internal", "pending"])
+async def test_harness_history_policy_only_changes_model_replay(tmp_path, mode):
+    service = await _service(tmp_path)
+    principal = SessionPrincipal("alice")
+    provider = StaticLLMProvider([LLMResult("original reply"), LLMResult("next reply")])
+    loop = _loop(provider, service)
+    builder = HarnessBuilder(loop.harness_descriptor)
+
+    class Policy:
+        async def project(self, *, principal, session_id, messages):
+            assert principal.user_id == "alice" and session_id == "s1"
+            assert [message.role for message in messages] == ["user", "assistant"]
+            if mode == "error":
+                raise PermissionError("history denied")
+            if mode == "foreign":
+                return (replace(messages[0], session_id="s2"),)
+            if mode == "internal":
+                return (replace(messages[0], visibility="internal"),)
+            if mode == "pending":
+                return (replace(messages[0], state="pending"),)
+            if mode == "empty":
+                return ()
+            return (replace(messages[0], content=[{"type": "text", "text": "approved summary"}]),)
+
+    try:
+        await loop.run(ChatRequest("original question", session_id="s1", principal=principal))
+        before = await service.history(principal, "s1", HistoryQuery())
+        if mode != "default":
+            builder.set_history_policy(Policy())
+            with pytest.raises(CapabilityConflictError):
+                builder.set_history_policy(Policy())
+        loop.harness_runtime = HarnessRuntime(builder.build(), core_safety_prompt="safe", core_tool_authorizer=lambda *_: None, revalidate_tool_call=lambda call: call)
+        request = ChatRequest("next question", session_id="s1", principal=principal, metadata={"history": [{"role": "user", "content": "untrusted fallback"}]})
+        if mode in {"error", "foreign", "internal", "pending"}:
+            with pytest.raises(PermissionError):
+                await loop.run(request)
+            assert len(provider.calls) == 1
+            assert len(await service.list_runs(principal, "s1")) == 1
+            return
+        await loop.run(request)
+        prompt = str(provider.calls[-1]["messages"])
+        assert "next question" in prompt and "untrusted fallback" not in prompt
+        assert ("original reply" in prompt) == (mode == "default")
+        assert ("original question" in prompt) == (mode == "default")
+        assert ("approved summary" in prompt) == (mode == "project")
+        after = await service.history(principal, "s1", HistoryQuery())
+        assert after.items[:2] == before.items
+        assert [m.sequence for m in after.items] == [1, 2, 3, 4]
+    finally:
+        await service.shutdown()
 
 
 @pytest.mark.asyncio

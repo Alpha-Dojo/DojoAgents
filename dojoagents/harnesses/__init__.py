@@ -4,7 +4,7 @@ from dojoagents.memory.interfaces.contracts import MemoryPolicySpec
 
 from .base import AgentHarness, HarnessDescriptor, validate_harness
 from .builder import HarnessBuilder
-from .capabilities import HarnessCapabilities
+from .capabilities import HarnessCapabilities, HistoryPolicy
 from .context import (
     HarnessBuildContext,
     HarnessRuntimeContext,
@@ -40,6 +40,7 @@ __all__ = [
     "HarnessBuildContext",
     "HarnessBuilder",
     "HarnessCapabilities",
+    "HistoryPolicy",
     "HarnessDescriptor",
     "HarnessError",
     "HarnessLifecycleError",

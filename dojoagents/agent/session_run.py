@@ -13,6 +13,7 @@ from dojoagents.memory.interfaces.dispatch import MemoryDispatch
 from dojoagents.agent.models import AgentResponse, ChatRequest
 from dojoagents.agent.providers import ProviderReadTimeout
 from dojoagents.harnesses.base import HarnessDescriptor
+from dojoagents.harnesses.capabilities import HistoryPolicy
 from dojoagents.logging import LOGGER
 from dojoagents.sessions.errors import SessionLeaseLostError, SessionNotFoundError
 from dojoagents.sessions.memory_sync import SessionMemorySyncWorker
@@ -307,6 +308,7 @@ class CanonicalAgentRun:
         model: str,
         agent_id: str,
         event_sink: AgentEventSink | None = None,
+        history_policy: HistoryPolicy | None = None,
         memory_sync_worker: SessionMemorySyncWorker | MemoryDispatch | None = None,
         task_group: anyio.abc.TaskGroup,
         owner_cancel_scope: anyio.CancelScope,
@@ -350,6 +352,14 @@ class CanonicalAgentRun:
         if isinstance(memory_sync_worker, MemoryDispatch):
             metadata["history"] = []
             durable_history = []
+        elif history_policy is not None:
+            # Keep the original records for sequence allocation and pending recovery.
+            projected = await history_policy.project(principal=principal, session_id=request.session_id, messages=tuple(messages))
+            durable_history = []
+            for item in projected:
+                if item.session_uid != session.session_uid or item.session_id != session.session_id or item.state != "committed" or item.visibility != "conversation":
+                    raise PermissionError("History policy returned a record outside the visible session")
+                durable_history.append(_history_message(item))
         else:
             durable_history = [_history_message(item) for item in messages]
         if recovering and not replay_from_start:
@@ -362,7 +372,7 @@ class CanonicalAgentRun:
                 metadata=metadata,
             )
         else:
-            if durable_history or "history" not in metadata:
+            if history_policy is not None or durable_history or "history" not in metadata:
                 metadata["history"] = durable_history
             request = replace(request, metadata=metadata)
 
@@ -637,6 +647,8 @@ class CanonicalAgentRun:
         return committed
 
     async def fail(self, error: BaseException) -> None:
+        from dojoagents.agent.loop import GuardrailHaltException
+
         LOGGER.exception(
             "Canonical agent run failing: run_id=%s session_id=%s buffered_event_count=%d error_type=%s error=%s",
             self.coordinator.run_id,
@@ -648,6 +660,8 @@ class CanonicalAgentRun:
         await self._prepare_terminal()
         code = "chat_deadline_exceeded" if isinstance(error, TimeoutError) else "agent_run_failed"
         payload = error.to_payload() if isinstance(error, ProviderReadTimeout) else {"code": code, "type": type(error).__name__, "message": str(error)}
+        if isinstance(error, GuardrailHaltException) and error.stopped_reason == "guardrail_halt":
+            payload.update(code="agent_tool_guardrail_halted", message=GuardrailHaltException.PUBLIC_MESSAGE)
         await self.coordinator.fail(payload)
         if self.coordinator.terminal_event is not None:
             self.event_sink.replay(self.coordinator.terminal_event.payload)

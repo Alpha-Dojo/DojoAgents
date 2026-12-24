@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, Sequence
 
 from dojoagents.memory.interfaces.contracts import MemoryPolicySpec
 from dojoagents.memory.layers import PersonalLayers
+from dojoagents.sessions.models import SessionMessageRecord, SessionPrincipal
 
 from .base import HarnessDescriptor
+
+
+class HistoryPolicy(Protocol):
+    """Project committed conversation records for model replay without changing the transcript."""
+
+    async def project(self, *, principal: SessionPrincipal, session_id: str, messages: tuple[SessionMessageRecord, ...]) -> Sequence[SessionMessageRecord]: ...
 
 
 @dataclass(frozen=True)
@@ -151,3 +158,4 @@ class HarnessCapabilities:
     skill_provider: Any | None = None
     skill_store: Any | None = None
     skill_evidence: Any | None = None
+    history_policy: HistoryPolicy | None = None

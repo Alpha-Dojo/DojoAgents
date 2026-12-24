@@ -11,6 +11,7 @@ from .capabilities import (
     ComponentSpec,
     FlowPolicySpec,
     HarnessCapabilities,
+    HistoryPolicy,
     IdentitySpec,
     MCPSourceSpec,
     MemoryProviderSpec,
@@ -63,6 +64,7 @@ class HarnessBuilder:
         self._skill_provider = self._skill_store = self._skill_evidence = None
         self._memory_store = None
         self._memory_policy: MemoryPolicySpec | None = None
+        self._history_policy: HistoryPolicy | None = None
         self._memories: dict[str, MemoryProviderSpec] = {}
         self._tool_transformers: dict[str, ToolTransformerSpec] = {}
         self._tool_authorizers: dict[str, ToolAuthorizerSpec] = {}
@@ -169,6 +171,13 @@ class HarnessBuilder:
         if store is None or self._memory_store is not None:
             raise CapabilityConflictError("missing or duplicate memory store")
         self._memory_store = store
+
+    def set_history_policy(self, policy: HistoryPolicy) -> None:
+        """Optionally project session history before a canonical turn begins."""
+        self._ensure_mutable()
+        if self._history_policy is not None or not callable(getattr(policy, "project", None)):
+            raise CapabilityConflictError("missing, duplicate or invalid history policy")
+        self._history_policy = policy
 
     def set_memory_policy(self, spec: MemoryPolicySpec) -> None:
         self._ensure_mutable()
@@ -283,6 +292,7 @@ class HarnessBuilder:
             tools=self._ordered(self._tools),
             mcp_sources=self._ordered(self._mcp_sources),
             memory_policy=self._memory_policy,
+            history_policy=self._history_policy,
             memory_store=self._memory_store,
             skill_store=self._skill_store,
             skill_provider=self._skill_provider,
