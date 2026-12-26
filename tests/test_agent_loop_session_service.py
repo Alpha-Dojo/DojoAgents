@@ -37,6 +37,7 @@ from dojoagents.sessions.service import SessionService
 from dojoagents.sessions.errors import SessionLeaseLostError
 from dojoagents.sessions.stores.file import FileSessionStore
 from dojoagents.skills.manager import SkillManager
+from dojoagents.tools.code_execution_tool import get_code_execution_spec
 from dojoagents.tools.executor import ToolExecutor
 from dojoagents.tools.registry import ToolRegistry, ToolSpec
 from dojoagents.tools.sandbox import SandboxPolicy
@@ -456,6 +457,49 @@ async def test_tool_does_not_start_when_message_checkpoint_fails(tmp_path):
     await service.shutdown()
 
 
+@pytest.mark.anyio
+async def test_image_turn_allows_calculation_but_not_nested_excluded_tools(tmp_path):
+    service = await _service(tmp_path)
+    code = """ocf, capex, revenue = 120, 85, 300
+fcf = ocf - capex
+print(fcf, f'{fcf / revenue:.2%}')
+print('terminal allowed:', dojo_tools.call_tool('terminal')['ok'])
+"""
+    provider = StaticLLMProvider([LLMResult("", [ToolCall("calc", "execute_code", {"code": code})]), LLMResult("done")])
+    loop = _loop(provider, service)
+    loop.config = replace(loop.config, enable_guardrails=True)
+    registry = loop.tool_executor.registry
+    loop.tool_executor.sandbox = SandboxPolicy(timeout_seconds=15)
+
+    async def probe(args):
+        return {"content": "called"}
+
+    for name in ("terminal", "code_execution", "write_file", "patch"):
+        registry.register(ToolSpec(name, name, {"type": "object"}, probe))
+    registry.register(get_code_execution_spec(registry, loop.tool_executor.sandbox, preload_packages=()))
+    principal = SessionPrincipal("alice")
+    try:
+        await loop.run(
+            ChatRequest(
+                "Calculate FCF and margin",
+                session_id="s-image",
+                principal=principal,
+                runtime_content=[
+                    {"type": "text", "text": "Calculate FCF and margin"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aQ=="}},
+                ],
+            )
+        )
+        assert [tool["name"] for tool in provider.calls[0]["tools"]] == ["execute_code"]
+        result = next(m["content"] for m in provider.calls[1]["messages"] if m["role"] == "tool")
+        assert "35 11.67%" in result
+        assert "terminal allowed: False" in result
+        await loop.run(ChatRequest("Next question", session_id="s-image", principal=principal))
+        assert "terminal" in {tool["name"] for tool in provider.calls[-1]["tools"]}
+    finally:
+        await service.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_cancelled_before_tool_call_skips_durable_tool_finish(tmp_path):
     service = await _service(tmp_path)
@@ -467,8 +511,8 @@ async def test_cancelled_before_tool_call_skips_durable_tool_finish(tmp_path):
                 tool_calls=[
                     ToolCall(
                         id="call-blocked",
-                        name="execute_code",
-                        arguments={"code": "print('blocked')"},
+                        name="terminal",
+                        arguments={"command": "echo blocked"},
                     )
                 ],
             ),

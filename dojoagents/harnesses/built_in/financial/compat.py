@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from dojoagents.agent.models import ChatRequest
+from dojoagents.agent.multimodal import openai_content_has_images
 from dojoagents.agent.guardrails import ToolGuardrailAction, ToolGuardrailDecision
 from dojoagents.agent.temporal_context import build_temporal_context_block
 
@@ -67,9 +68,7 @@ class FinancialLegacyBehavior:
         financial_context = self.context_codec.decode(request)
         if financial_context is not None:
             blocks.append(financial_context.prompt_block())
-            blocks.append(
-                loop.extension_registry.prompt_context(financial_context)
-            )
+            blocks.append(loop.extension_registry.prompt_context(financial_context))
         if ctx.has_prompt_pack(PACK_DASHBOARD_PROTOCOL) or ctx.has_prompt_pack(PACK_DASHBOARD_VIZ):
             locale = str(request.metadata.get("locale") or "en")
             if ctx.has_prompt_pack(PACK_DASHBOARD_VIZ):
@@ -129,12 +128,14 @@ class FinancialLegacyBehavior:
 
         if tool_name not in EXECUTE_CODE_TOOL_NAMES:
             return None
+        content = request.runtime_content if request.runtime_content is not None else request.metadata.get("user_content")
         classification = await classify_execute_code(
             str(arguments.get("code") or ""),
             request.message,
             loop.usage_llm_provider,
             model=model_id,
             request_metadata=request.metadata,
+            image_turn=openai_content_has_images(content),
         )
         blocked, message, code = execute_code_guardrail_from_classification(
             tool_name,

@@ -24,7 +24,7 @@ from dojoagents.tools.dojo_tools_stub import (
     build_dojo_tools_stub_code,
 )
 from dojoagents.tools.dojo_tools_runtime import format_execute_code_error_hint
-from dojoagents.tools.process_registry import active_session_id
+from dojoagents.tools.process_registry import active_excluded_tools, active_session_id
 from dojoagents.tools.registry import ToolSpec
 from dojoagents.tools.sandbox import SandboxPolicy
 from dojoagents.utils.async_runtime import SyncWorkload, run_sync_bounded
@@ -533,6 +533,13 @@ async def handle_code_execution(
     code_content = args.get("code")
     rpc_session_id = os.urandom(6).hex()
     socket_path = os.path.join(tempfile.gettempdir(), f"dojo-rpc-{rpc_session_id}.sock")
+
+    # Nested RPC bypasses the model's tool list and before-call hook. Scope both
+    # the RPC dispatcher and generated helpers without mutating the shared registry.
+    if excluded := active_excluded_tools.get():
+        tool_registry = tool_registry.clone()
+        for name in excluded:
+            tool_registry.remove(name)
 
     rpc_server = AsyncCodeExecutionRPC(
         socket_path,

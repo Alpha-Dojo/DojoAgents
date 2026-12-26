@@ -12,6 +12,7 @@ from dojoagents.utils.detached_tasks import start_detached
 # Context variable to track active session ID (typically session key) during tool execution
 active_session_id = contextvars.ContextVar("active_session_id", default="")
 active_session_principal = contextvars.ContextVar("active_session_principal", default=None)
+active_excluded_tools: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("active_excluded_tools", default=frozenset())
 # Latest user message for the active agent run (order intent resolution, etc.)
 active_user_message = contextvars.ContextVar("active_user_message", default="")
 
@@ -74,9 +75,7 @@ class BackgroundProcessSession:
 class AsyncProcessRegistry:
     def __init__(self):
         self.processes: Dict[str, BackgroundProcessSession] = {}
-        self._completion_send, self.completion_events = anyio.create_memory_object_stream[dict[str, Any]](
-            max_buffer_size=32
-        )
+        self._completion_send, self.completion_events = anyio.create_memory_object_stream[dict[str, Any]](max_buffer_size=32)
 
     async def spawn(self, command: str, env_vars: dict = None) -> BackgroundProcessSession:
         session_id = uuid.uuid4().hex[:12]

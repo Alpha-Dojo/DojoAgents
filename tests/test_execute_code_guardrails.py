@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from dojoagents.harnesses.built_in.financial.compat import FinancialLegacyBehavior
 from dojoagents.harnesses.built_in.financial.policies.execute_code_guardrails import (
     ExecuteCodeClassification,
     classify_execute_code,
     execute_code_guardrail_from_classification,
 )
 from dojoagents.agent.guardrails import ToolCallGuardrailController, ToolGuardrailAction, ToolGuardrailDecision, toolguard_synthetic_result
-from dojoagents.agent.models import LLMResult
+from dojoagents.agent.models import ChatRequest, LLMResult
 from dojoagents.agent.providers import StaticLLMProvider
 
 
@@ -150,6 +153,23 @@ async def test_classifier_caches_by_code_hash() -> None:
     await classify_execute_code("print(1)", "msg", provider, model="test-model", request_metadata=metadata)
     await classify_execute_code("print(1)", "msg", provider, model="test-model", request_metadata=metadata)
     assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_financial_classifier_distinguishes_image_inputs_without_forwarding_images():
+    provider = StaticLLMProvider([LLMResult(_classification_json(allow_execution=True))])
+    loop = SimpleNamespace(usage_llm_provider=provider)
+    behavior = FinancialLegacyBehavior()
+    args = {"code": "print((120 - 85) / 300)"}
+    request = ChatRequest("Calculate FCF margin", user_id="alice", session_id="s")
+    await behavior.authorize_tool(loop, request, "execute_code", args, "test-model")
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aQ=="}}
+    await behavior.authorize_tool(loop, replace(request, runtime_content=[image]), "execute_code", args, "test-model")
+    assert len(provider.calls) == 2
+    text_review, image_review = (call["messages"] for call in provider.calls)
+    assert text_review != image_review
+    assert "image" in image_review[0]["content"].lower()
+    assert "data:image/" not in str(image_review)
 
 
 def test_loop_style_guardrail_decision_for_inline_data() -> None:

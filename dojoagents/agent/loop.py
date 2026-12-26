@@ -1093,6 +1093,7 @@ class AgentLoop:
             )
         harness_state = state_factory(request=request)
         from dojoagents.tools.process_registry import (
+            active_excluded_tools,
             active_user_message,
             active_write_session_file_guard,
             WriteSessionFileGuardContext,
@@ -1715,9 +1716,9 @@ class AgentLoop:
 
         # Define before tool call hook to check Dojo's guardrails
         async def check_guardrails_before(event: BeforeToolCallEvent) -> None:
-            if event.tool_use and invocation_state.get("_dojo_image_turn"):
+            if event.tool_use and excluded_tools:
                 tool_name = str(event.tool_use.get("name") or "")
-                if tool_name in IMAGE_TURN_EXCLUDED_TOOLS:
+                if tool_name in excluded_tools:
                     from dojoagents.agent.guardrails import (
                         toolguard_synthetic_result,
                         ToolGuardrailDecision,
@@ -1726,7 +1727,7 @@ class AgentLoop:
                     decision = ToolGuardrailDecision(
                         action=ToolGuardrailAction.BLOCK,
                         code="image_turn_tool_block",
-                        message=(f"Blocked {tool_name}: the user attached image(s) in this turn. " "Answer from the image directly instead of using shell or code tools."),
+                        message=f"Blocked {tool_name} on this image turn. Read images directly with vision. If available, use execute_code for calculations on extracted values.",
                         tool_name=tool_name,
                     )
                     blocked_res = toolguard_synthetic_result(decision)
@@ -2124,6 +2125,7 @@ class AgentLoop:
         async def _invoke_agent(prompt: Any, *, budget: Limits = limits) -> Any:
             from strands.types.exceptions import EventLoopException
 
+            excluded_token = active_excluded_tools.set(excluded_tools)
             try:
                 return await agent.invoke_async(prompt=prompt, invocation_state=invocation_state, limits=budget)
             except EventLoopException as exc:
@@ -2131,6 +2133,8 @@ class AgentLoop:
                 if isinstance(exc.__cause__, (SessionLeaseLostError, GuardrailHaltException)):
                     raise exc.__cause__
                 raise
+            finally:
+                active_excluded_tools.reset(excluded_token)
 
         try:
             result = await _invoke_agent(user_prompt)
