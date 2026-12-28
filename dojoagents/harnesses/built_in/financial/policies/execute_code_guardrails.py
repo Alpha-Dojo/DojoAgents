@@ -31,6 +31,11 @@ _CLASSIFIER_SYSTEM_PROMPT = (
     "loads prior tool results, or runs numerical transforms on fetched data."
 )
 
+_IMAGE_INPUT_RULE = (
+    "\n- The user attached an image. Allow arithmetic and verification on individual values read visually "
+    "from the user's image. Still reject invented market data and hardcoded replacements for live data."
+)
+
 _BLOCK_MESSAGES = {
     "hardcoded_market_data": (
         "Blocked {tool_name}: {explanation} "
@@ -112,6 +117,7 @@ async def classify_execute_code(
     *,
     model: str,
     request_metadata: dict[str, Any] | None = None,
+    image_turn: bool = False,
 ) -> ExecuteCodeClassification:
     """Use the configured LLM to decide whether an execute_code script should run."""
     normalized = (code or "").strip()
@@ -120,7 +126,7 @@ async def classify_execute_code(
 
     metadata = request_metadata if isinstance(request_metadata, dict) else {}
     cache_bucket = metadata.setdefault("_execute_code_classifications", {})
-    cache_key = _code_cache_key(normalized)
+    cache_key = ("image:" if image_turn else "") + _code_cache_key(normalized)
     if isinstance(cache_bucket, dict) and cache_key in cache_bucket:
         cached = cache_bucket[cache_key]
         if isinstance(cached, dict):
@@ -129,7 +135,7 @@ async def classify_execute_code(
     clipped_code = _clip_code_for_classifier(normalized)
     user_payload = f"Latest user message:\n{(user_message or '').strip() or '(empty)'}\n\n" f"Proposed execute_code script:\n```python\n{clipped_code}\n```"
     messages = [
-        {"role": "system", "content": _CLASSIFIER_SYSTEM_PROMPT},
+        {"role": "system", "content": _CLASSIFIER_SYSTEM_PROMPT + (_IMAGE_INPUT_RULE if image_turn else "")},
         {"role": "user", "content": user_payload},
     ]
     try:
