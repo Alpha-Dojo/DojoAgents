@@ -458,6 +458,68 @@ async def test_tool_does_not_start_when_message_checkpoint_fails(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_bedrock_tool_continuation_stays_out_of_session_history(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from dojoagents.agent import bedrock_provider as br
+    from dojoagents.config.models import LLMProviderConfig
+
+    model = "global.openai.gpt-6.3-astra"
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    requests = []
+    executed = []
+
+    def events(turn):
+        yield {"messageStart": {"role": "assistant"}}
+        if turn == 1:
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "private-thinking"}}}}
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "private-signature"}}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        if turn <= 2:
+            index = int(turn == 1)
+            yield {"contentBlockDelta": {"contentBlockIndex": index, "delta": {"text": "Checking."}}}
+            yield {"contentBlockStop": {"contentBlockIndex": index}}
+            use = {"name": "lookup", "toolUseId": f"lookup_{turn}"}
+            yield {"contentBlockStart": {"contentBlockIndex": index + 1, "start": {"toolUse": use}}}
+            yield {"contentBlockDelta": {"contentBlockIndex": index + 1, "delta": {"toolUse": {"input": json.dumps({"n": turn})}}}}
+            yield {"contentBlockStop": {"contentBlockIndex": index + 1}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+        else:
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Done."}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    def invoke(**body):
+        requests.append(body["messages"])
+        return {"stream": events(len(requests))}
+
+    async def lookup(args):
+        executed.append(args["n"])
+        return "42"
+
+    client.converse_stream.side_effect = invoke
+    service = await _service(tmp_path)
+    loop = _loop(br.BedrockNativeProvider(LLMProviderConfig(model=model, api_key="fake", max_retries=0)), service)
+    loop.config = replace(loop.config, model=model)
+    loop.model_context_registry.resolve = AsyncMock(return_value=128000)
+    loop.tool_executor.registry.register(ToolSpec("lookup", "Lookup", {"type": "object", "properties": {"n": {"type": "integer"}}}, lookup))
+    request = ChatRequest("check twice", principal=SessionPrincipal("alice"), session_id="private")
+    try:
+        answer = await loop.run(request)
+        assert executed == [1, 2] and len(requests) == 3
+        for wire in requests[1:]:
+            assert wire[1]["content"][0] == {"reasoningContent": {"reasoningText": {"text": "private-thinking", "signature": "private-signature"}}}
+        history = await service.history(request.principal, request.session_id, HistoryQuery())
+        assert "private-thinking" not in repr((history, answer, request))
+        assert "private-signature" not in repr((history, answer, request))
+        await loop.run(replace(request, message="new turn"))
+        assert "reasoningContent" not in repr(requests[-1])
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.anyio
 async def test_image_turn_allows_calculation_but_not_nested_excluded_tools(tmp_path):
     service = await _service(tmp_path)
     code = """ocf, capex, revenue = 120, 85, 300

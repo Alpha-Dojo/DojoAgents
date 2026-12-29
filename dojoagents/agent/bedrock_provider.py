@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import closing
 from contextvars import ContextVar
+from copy import deepcopy
 
 import anyio
 import boto3
@@ -238,22 +239,93 @@ def _usage(raw):
     return dict(prompt_tokens=prompt, completion_tokens=raw["outputTokens"], total_tokens=prompt + raw["outputTokens"], cache_read_tokens=read, cache_write_tokens=write)
 
 
-# Count the block on the wire without retaining the payload. Only _result selects visible output.
-_REDACTED = {"reasoningContent": None}
+class _ReasoningDelta:
+    """Assemble a single Converse union block, never a visible text delta."""
+
+    def __init__(self):
+        self.redacted = bytearray()
+        self.text = []
+        self.signature = []
+
+    def add(self, delta):
+        if isinstance(delta, dict) and len(delta) == 1:
+            key, value = next(iter(delta.items()))
+            if key == "redactedContent" and isinstance(value, bytes) and value and not self.text:
+                self.redacted.extend(value)
+                return
+            if not self.redacted and isinstance(value, str):
+                if key == "text" and not self.signature:
+                    self.text.append(value)
+                    return
+                if key == "signature" and self.text and value:
+                    self.signature.append(value)
+                    return
+        raise BedrockError("Unsupported Bedrock stream delta")
+
+    def finish(self):
+        if self.redacted:
+            return {"reasoningContent": {"redactedContent": bytes(self.redacted)}}
+        value = {"text": "".join(self.text)}
+        if self.signature:
+            value["signature"] = "".join(self.signature)
+        return {"reasoningContent": {"reasoningText": value}}
 
 
-def _is_redacted_reasoning(block):
-    reasoning = block.get("reasoningContent")
-    return len(block) == 1 and isinstance(reasoning, dict) and len(reasoning) == 1 and isinstance(reasoning.get("redactedContent"), bytes)
+def _valid_reasoning(value):
+    if not isinstance(value, dict) or len(value) != 1:
+        return False
+    if "redactedContent" in value:
+        return isinstance(value["redactedContent"], bytes) and bool(value["redactedContent"])
+    text = value.get("reasoningText")
+    return (
+        isinstance(text, dict)
+        and set(text) <= {"text", "signature"}
+        and isinstance(text.get("text"), str)
+        and ("signature" not in text or (isinstance(text["signature"], str) and bool(text["signature"])))
+    )
 
 
-def _result(blocks, stop, usage, names, *, model=""):
+_CONTINUATION = "_dojo_bedrock_continuation"
+
+
+class _Continuation:
+    """Private to one invocation_state. Never put native blocks on a result, tool or Strands message."""
+
+    __slots__ = ("scope", "_system", "_visible", "_turns")
+
+    def __init__(self, scope):
+        self.scope = scope
+        self._turns = {}
+
+    def remember(self, system, visible, blocks, result):
+        self._system = system
+        # Strands merges text, then emits tools. Keep the wire ordering separately.
+        projected = [{"text": result.content}] if result.content.strip() else []
+        projected.extend({"toolUse": {"toolUseId": t.id, "name": t.name, "input": t.arguments}} for t in result.tool_calls)
+        self._visible = deepcopy([*visible, {"role": "assistant", "content": projected}])
+        # Streaming tool input arrives as JSON fragments. Replay validated objects.
+        native = deepcopy(blocks)
+        calls = iter(result.tool_calls)
+        for block in native:
+            if "toolUse" in block:
+                block["toolUse"]["input"] = deepcopy(next(calls).arguments)
+        self._turns[len(visible)] = native
+
+    def restore(self, body):
+        history = body["messages"]
+        size = len(self._visible)
+        if self._system != body.get("system") or len(history) <= size or history[:size] != self._visible:
+            raise BedrockError("Bedrock tool continuation history changed")
+        # Patch only the outbound request, never the public transcript or the tool results.
+        body["messages"] = list(history)
+        for index, blocks in self._turns.items():
+            body["messages"][index] = {"role": "assistant", "content": blocks}
+
+
+def _result(blocks, stop, usage, names):
     calls, text, ids = [], [], set()
     for block in blocks:
-        if block is _REDACTED or _is_redacted_reasoning(block):
-            # Other models may require the original reasoning block in the tool follow-up.
-            if stop == "tool_use" and model != "openai.gpt-6-luna" and not model.endswith(".openai.gpt-6-luna"):
-                raise BedrockError("Bedrock tool continuation with reasoning is unsupported for this model")
+        if set(block) == {"reasoningContent"} and _valid_reasoning(block["reasoningContent"]):
             continue
         if set(block) == {"text"}:
             text.append(block["text"])
@@ -330,8 +402,11 @@ def _read_stream(events, ctx, started, callback, response, *, no_arg_tools=()):
             delta = data["delta"]
             if delta.get("text") or delta.get("reasoningContent") or (delta.get("toolUse") or {}).get("input"):
                 mark_model_chunk(ctx, started, content=bool(delta.get("text", "").strip()))
-            if _is_redacted_reasoning(delta) and (not current or current is _REDACTED):
-                current = _REDACTED
+            if set(delta) == {"reasoningContent"} and (not current or isinstance(current, _ReasoningDelta)):
+                current = current or _ReasoningDelta()
+                current.add(delta["reasoningContent"])
+            elif isinstance(current, _ReasoningDelta):
+                raise BedrockError("Unsupported Bedrock stream delta")
             elif set(delta) == {"text"} and (not current or "text" in current):
                 if not current:
                     current = {"text": ""}
@@ -346,7 +421,9 @@ def _read_stream(events, ctx, started, callback, response, *, no_arg_tools=()):
                 raise BedrockError("Unsupported Bedrock stream delta")
         elif kind == "contentBlockStop" and current is not None:
             # Haiku may send an empty input delta. Wait for all chunks and reject missing deltas.
-            if saw_tool_delta:
+            if isinstance(current, _ReasoningDelta):
+                current = current.finish()
+            elif saw_tool_delta:
                 tool = current["toolUse"]
                 if tool["input"] == "" and tool["name"] in no_arg_tools:
                     tool["input"] = {}
@@ -408,6 +485,7 @@ class BedrockNativeProvider:
 
     def __init__(self, config: LLMProviderConfig):
         self.config = config
+        self._continuation_owner = object()
         # The service may overlay several independently scoped credentials before model selection.
         regions = config.options.get("model_regions", {})
         if not isinstance(regions, dict):
@@ -429,9 +507,11 @@ class BedrockNativeProvider:
         return [*system, *history]
 
     async def chat(self, messages, tools, *, model, stream=False, metadata=None, stream_callback=None) -> LLMResult:
+        """Direct tool callers must reuse a private metadata dict per run, then discard it."""
         cfg = self.config
         started_at = time.time()
         response = {}
+        prior = metadata.pop(_CONTINUATION, None) if metadata is not None else None
         with model_request_log(self.name, model, metadata, requested=stream, effective=stream, tool_count=len(tools), max_attempts=1) as (ctx, started):
             ctx.update(region=self.region, operation="ConverseStream" if stream else "Converse")
             validate_bedrock_model(model)
@@ -439,8 +519,13 @@ class BedrockNativeProvider:
                 raise BedrockError("Bedrock requires the selected model, no custom headers and zero retries")
             key = cfg.model_keys.get(model) or cfg.api_key
             validate_bedrock_key(key)
+            scope = (self._continuation_owner, model, self.region, ctx["session_id"], ctx["run_id"], (metadata or {}).get("run_id"))
+            state = prior if isinstance(prior, _Continuation) and prior.scope == scope else None
             try:
                 body = _request(messages, tools, model)
+                visible = body["messages"]
+                if state is not None:
+                    state.restore(body)
                 ctx["attempt"] = 1
                 log_model_request("llm_request_attempt", ctx)
                 blocks, stop = await _invoke_bounded(
@@ -458,7 +543,18 @@ class BedrockNativeProvider:
                 usage = _usage(raw_usage)
                 if usage and type(raw_usage.get("totalTokens")) is int and raw_usage["totalTokens"] != usage["total_tokens"]:
                     ctx["aws_total_token_difference"] = raw_usage["totalTokens"] - usage["total_tokens"]
-                result = _result(blocks, stop, usage, {t["name"] for t in tools}, model=model)
+                result = _result(blocks, stop, usage, {t["name"] for t in tools})
+                if result.tool_calls:
+                    reasoning = [b["reasoningContent"] for b in blocks if "reasoningContent" in b]
+                    if reasoning and metadata is None:
+                        # Preserve the legacy stateless Luna API for redacted-only output.
+                        if not (model == "openai.gpt-6-luna" or model.endswith(".openai.gpt-6-luna")) or any("reasoningText" in b for b in reasoning):
+                            raise BedrockError("Bedrock tool continuation requires a shared per-run metadata dict")
+                    elif reasoning:
+                        state = state or _Continuation(scope)
+                        state.remember(body.get("system"), visible, blocks, result)
+                    if state is not None:
+                        metadata[_CONTINUATION] = state
             except anyio.get_cancelled_exc_class():
                 raise
             except Exception as exc:
@@ -474,6 +570,9 @@ class BedrockNativeProvider:
                     if code == "ValidationException" and not ctx["stream_opened"]:
                         limit, requested = parse_context_length_error(detail.get("Message", ""))
                         if limit or requested:
+                            # The bridge may retry after compaction. Recheck the original prefix on that attempt.
+                            if state is not None:
+                                metadata[_CONTINUATION] = state
                             raise ContextLengthExceededError("Bedrock context length exceeded", max_context=limit, requested_tokens=requested) from None
                     error = BedrockError(f"Bedrock {code} (HTTP {ctx.get('http_status', 'unknown')}, Request ID {ctx.get('aws_request_id', 'unknown')})")
                 elif isinstance(exc, (ReadTimeoutError, StreamReadTimeout)):

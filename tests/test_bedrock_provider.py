@@ -16,6 +16,8 @@ from dojoagents.config.bedrock import ENDPOINT, REGION, bedrock_location
 from dojoagents.config.loader import _provider_config
 
 LUNA = "us.openai.gpt-6-luna"
+ASTRA = "global.openai.gpt-6.3-astra"
+SOL = "us.openai.gpt-6.2-sol"
 HAIKU = "us.anthropic.claude-haiku-5-5"
 USER = [{"role": "user", "content": "hello"}]
 TOOLS = [{"name": "echo", "parameters": {"type": "object"}}]
@@ -116,13 +118,154 @@ async def test_invalid_reasoning_stream(monkeypatch, blocks, error):
     client.converse_stream.assert_called_once()
 
 
-def test_reasoning_cannot_silently_drop_required_tool_history():
-    tool = {"toolUse": {"toolUseId": "call_1", "name": "echo", "input": {}}}
-    with pytest.raises(br.BedrockError, match="tool continuation"):
-        br._result([REDACTED, tool], "tool_use", None, {"echo"}, model=HAIKU)
-    signed = {"reasoningContent": {"reasoningText": {"text": "private", "signature": "private"}}}
-    with pytest.raises(br.BedrockError, match="Unexpected Bedrock output block"):
-        br._result([signed, tool], "tool_use", None, {"echo"}, model=LUNA)
+@pytest.mark.anyio
+async def test_stateless_client_cannot_lose_required_reasoning(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    call = {"toolUse": {"toolUseId": "tc", "name": "echo", "input": {}}}
+    client.converse.return_value = {"output": {"message": {"content": [REDACTED, call]}}, "stopReason": "tool_use"}
+    with pytest.raises(br.BedrockError, match="metadata"):
+        await provider(ASTRA).chat(USER, TOOLS, model=ASTRA)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("model", [ASTRA, SOL, LUNA])
+async def test_private_reasoning_roundtrip_across_two_tool_turns(monkeypatch, caplog, model):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    first = [
+        START,
+        HIDDEN,
+        HIDDEN,
+        END,
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "progress"}}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        *tool_block(2, "echo", '{"x":1}'),
+        *tool_block(3, "echo", '{"x":2}'),
+        {"messageStop": {"stopReason": "tool_use"}},
+    ]
+    second = [START]
+    for key, value in [("text", "private-"), ("text", "thought"), ("signature", "private-sig")]:
+        second.append({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {key: value}}}})
+    second.extend([END, *tool_block(1, "echo", '{"x":3}'), {"messageStop": {"stopReason": "tool_use"}}])
+    final = [START, TEXT, END, {"messageStop": {"stopReason": "end_turn"}}]
+    client.converse_stream.side_effect = [{"stream": (v for v in events)} for events in (first, second, final)]
+    metadata = {"session_id": "s"}
+    messages = list(USER)
+    chunks = []
+    chat = provider(model).chat
+    for expected in ([1, 2], [3], []):
+        answer = await chat(messages, TOOLS, model=model, metadata=metadata, stream=True, stream_callback=chunks.append)
+        assert [c.arguments["x"] for c in answer.tool_calls] == expected
+        assert "private-" not in repr((answer, messages, metadata, chunks)) + caplog.text
+        if expected:
+            blocks = [{"text": answer.content}] if answer.content else []
+            blocks.extend({"toolUse": {"toolUseId": c.id, "name": c.name, "input": c.arguments}} for c in answer.tool_calls)
+            messages.append({"role": "assistant", "content": blocks})
+            messages.append({"role": "user", "content": [{"toolResult": {"toolUseId": c.id, "content": [{"text": "42"}]}} for c in reversed(answer.tool_calls)]})
+    assert chunks == ["progress", "ok"]
+    wire = client.converse_stream.call_args.kwargs["messages"]
+    assert wire[1]["content"] == [{"reasoningContent": {"redactedContent": b"private-reasoning" * 2}}, *messages[1]["content"]]
+    assert wire[3]["content"] == [{"reasoningContent": {"reasoningText": {"text": "private-thought", "signature": "private-sig"}}}, *messages[3]["content"]]
+    assert [t["toolResult"]["toolUseId"] for t in wire[2]["content"]] == ["call_3", "call_2"]
+    assert "reasoningContent" not in str(messages)
+
+
+@pytest.mark.anyio
+async def test_nonstream_replay_is_bound_to_original_history_and_run(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    call = {"toolUse": {"toolUseId": "tc", "name": "echo", "input": {"a": 1}}}
+    native = [{"text": "a"}, REDACTED, {"text": "b"}, call]
+    client.converse.return_value = {"output": {"message": {"content": native}}, "stopReason": "tool_use"}
+    metadata = {"session_id": "s", "run_id": "r"}
+    chat = provider(ASTRA).chat
+    result = await chat(USER, TOOLS, model=ASTRA, metadata=metadata)
+    assert result.content == "ab" and "private-" not in repr(result)
+    history = [*USER, {"role": "assistant", "content": [{"text": "ab"}, call]}, {"role": "tool", "tool_call_id": "tc", "content": "42"}]
+    client.converse.return_value = {"output": {"message": {"content": [{"text": "done"}]}}, "stopReason": "end_turn"}
+    for other in ({}, {**metadata, "session_id": "other"}, {**metadata, "run_id": "other"}):
+        await chat(history, TOOLS, model=ASTRA, metadata=other)
+        assert "private-" not in str(client.converse.call_args)
+    await provider(SOL).chat(history, TOOLS, model=SOL, metadata=dict(metadata))
+    assert "private-" not in str(client.converse.call_args)
+    with pytest.raises(br.BedrockError, match="history"):
+        await chat([{"role": "user", "content": "different"}, *history[1:]], TOOLS, model=ASTRA, metadata=dict(metadata))
+    await chat(history, TOOLS, model=ASTRA, metadata=metadata)
+    assert client.converse.call_args.kwargs["messages"][1]["content"] == native
+    await chat(history, TOOLS, model=ASTRA, metadata=metadata)
+    assert "private-" not in str(client.converse.call_args)
+
+
+@pytest.mark.anyio
+async def test_concurrent_bedrock_runs_with_identical_tool_ids_are_isolated(monkeypatch):
+    chat = provider(ASTRA).chat
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    call = {"toolUse": {"toolUseId": "same", "name": "echo", "input": {}}}
+    first = anyio.Event()
+    second = anyio.Event()
+    seen = {}
+
+    def invoke(messages, **kwargs):
+        label = messages[0]["content"][0]["text"]
+        if len(messages) == 1:
+            content = [{"reasoningContent": {"redactedContent": label.encode()}}, call]
+            return {"output": {"message": {"content": content}}, "stopReason": "tool_use"}
+        seen[label] = messages[1]["content"][0]["reasoningContent"]["redactedContent"]
+        return {"output": {"message": {"content": [{"text": "done"}]}}, "stopReason": "end_turn"}
+
+    async def run(label, ready, other):
+        state = {"session_id": "same-session"}
+        messages = [{"role": "user", "content": label}]
+        await chat(messages, TOOLS, model=ASTRA, metadata=state)
+        ready.set()
+        await other.wait()
+        messages.extend([{"role": "assistant", "content": [call]}, {"role": "tool", "tool_call_id": "same", "content": "42"}])
+        await chat(messages, TOOLS, model=ASTRA, metadata=state)
+
+    client.converse.side_effect = invoke
+    async with anyio.create_task_group() as group:
+        group.start_soon(run, "a", first, second)
+        group.start_soon(run, "b", second, first)
+    assert seen == {"a": b"a", "b": b"b"}
+
+
+@pytest.mark.anyio
+async def test_context_retry_cannot_send_a_modified_signed_history(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    tool = {"toolUse": {"toolUseId": "one", "name": "echo", "input": {}}}
+    signed = {"reasoningContent": {"reasoningText": {"text": "private", "signature": "sig"}}}
+    client.converse.return_value = {"output": {"message": {"content": [signed, tool]}}, "stopReason": "tool_use"}
+    chat = provider(ASTRA).chat
+    state = {}
+    await chat(USER, TOOLS, model=ASTRA, metadata=state)
+    turns = [{"role": "assistant", "content": [tool]}, {"role": "tool", "tool_call_id": "one", "content": "42"}]
+    client.converse.side_effect = br.ClientError({"Error": {"Code": "ValidationException", "Message": "maximum context length is 1024"}}, "Converse")
+    with pytest.raises(br.ContextLengthExceededError):
+        await chat([*USER, *turns], TOOLS, model=ASTRA, metadata=state)
+    with pytest.raises(br.BedrockError, match="history changed"):
+        await chat([{"role": "user", "content": "summary"}, *turns], TOOLS, model=ASTRA, metadata=state)
+    assert client.converse.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_invalid_tool_history_does_not_leave_private_blocks_for_later_use(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(br, "_client", lambda *_: client)
+    call = {"toolUse": {"toolUseId": "one", "name": "echo", "input": {}}}
+    client.converse.return_value = {"output": {"message": {"content": [REDACTED, call]}}, "stopReason": "tool_use"}
+    chat = provider(ASTRA).chat
+    metadata = {}
+    await chat(USER, TOOLS, model=ASTRA, metadata=metadata)
+    history = [*USER, {"role": "assistant", "content": [call]}]
+    with pytest.raises(br.BedrockError, match="Missing Bedrock tool results|Incomplete Bedrock history"):
+        await chat(history, TOOLS, model=ASTRA, metadata=metadata)
+    assert client.converse.call_count == 1
+    client.converse.return_value = {"output": {"message": {"content": [{"text": "done"}]}}, "stopReason": "end_turn"}
+    await chat([*history, {"role": "tool", "tool_call_id": "one", "content": "later"}], TOOLS, model=ASTRA, metadata=metadata)
+    assert "private-reasoning" not in repr(client.converse.call_args)
 
 
 @pytest.mark.anyio
